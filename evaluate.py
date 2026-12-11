@@ -6,6 +6,7 @@ import math
 import os
 import re
 import statistics
+import sys
 import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -16,6 +17,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import requests
 from transformers import AutoTokenizer
+from tqdm import tqdm
 
 
 def compact_json(value):
@@ -291,9 +293,13 @@ def save_plots(results, output_dir):
 
 
 def evaluate(rows, tokenizer, args):
+    print(f"Checking duplicates across {len(rows)} samples...", flush=True)
     mark_duplicates(rows, args.near_duplicate_threshold)
     results = []
-    with requests.Session() as session:
+    interactive = sys.stderr.isatty()
+    with requests.Session() as session, tqdm(
+        total=len(rows), desc="Evaluating", unit="sample", disable=not interactive
+    ) as progress:
         for index, row in enumerate(rows, 1):
             context_tokens, tokenization = count_context_tokens(tokenizer, row)
             result = {
@@ -306,6 +312,7 @@ def evaluate(rows, tokenizer, args):
                 "duplicate_type": row["duplicate_type"],
                 "duplicate_of": row["duplicate_of"], "errors": [],
             }
+            progress.set_postfix_str(f"line={row['line_number']} perplexity", refresh=True)
             try:
                 result["perplexity"], result["perplexity_scored_tokens"] = score_perplexity(
                     session, args.base_url, args.model, row["perplexity_text"],
@@ -314,6 +321,7 @@ def evaluate(rows, tokenizer, args):
             except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
                 result["errors"].append(f"perplexity: {exc}")
             if row["question"] is not None:
+                progress.set_postfix_str(f"line={row['line_number']} alignment", refresh=True)
                 try:
                     result["aligned"], result["alignment_reason"] = judge_alignment(
                         session, args.judge_base_url or args.base_url, args.judge_model,
@@ -323,7 +331,8 @@ def evaluate(rows, tokenizer, args):
                 except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
                     result["errors"].append(f"alignment: {exc}")
             results.append(result)
-            if index % 10 == 0 or index == len(rows):
+            progress.update(1)
+            if not interactive and (index % 10 == 0 or index == len(rows)):
                 print(f"Evaluated {index}/{len(rows)} samples", flush=True)
     return results
 
@@ -352,10 +361,12 @@ def main(argv=None):
     rows = read_jsonl(args.input, args.limit)
     if not rows:
         parser.error("input contains no samples")
+    print(f"Loaded {len(rows)} samples. Loading tokenizer...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer or args.model)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     results = evaluate(rows, tokenizer, args)
     summary = summarize(results)
+    print("Writing results and charts...", flush=True)
     with (args.output_dir / "per_sample.jsonl").open("w", encoding="utf-8") as handle:
         for result in results:
             handle.write(json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n")

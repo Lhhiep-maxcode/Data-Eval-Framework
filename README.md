@@ -28,4 +28,6 @@ python evaluate.py data.jsonl --limit 100 --base-url http://localhost:8000/v1 --
 
 The output directory contains `per_sample.jsonl`, `summary.json`, and four PNGs: `perplexity.png`, `alignment.png`, `diversity.png`, and `context_length.png`. Each row records the source line number and any metric errors. A failed remote metric is reported as an error rather than a score, and the process exits nonzero after writing the available results.
 
+In a terminal, `tqdm` shows completed samples, speed, ETA, and the current line/metric. When output is redirected to a log, the script prints a progress line every 10 samples.
+
 Near duplicates are grouped against earlier unique rows using normalized text and `SequenceMatcher`. This simple pairwise method is best suited to limited samples and can take quadratic time on large files.
