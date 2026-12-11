@@ -1,0 +1,372 @@
+"""Evaluate a JSONL dataset using a vLLM server and a local tokenizer."""
+
+import argparse
+import json
+import math
+import os
+import re
+import statistics
+import unicodedata
+from difflib import SequenceMatcher
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import requests
+from transformers import AutoTokenizer
+
+
+def compact_json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def content_text(content):
+    """Extract readable text from OpenAI string or content-parts messages."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if (isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text")
+                    and isinstance(part.get("text"), str)):
+                parts.append(part["text"])
+            else:
+                parts.append(compact_json(part))
+        return "\n".join(parts)
+    return "" if content is None else compact_json(content)
+
+
+def parse_row(row, line_number):
+    if "messages" in row:
+        messages = row["messages"]
+        tools = row.get("tools", [])
+        if tools is None:
+            tools = []
+        if not isinstance(messages, list) or not messages or not all(
+            isinstance(message, dict) and isinstance(message.get("role"), str)
+            for message in messages
+        ):
+            raise ValueError(f"Line {line_number} needs a nonempty list of OpenAI messages")
+        if not isinstance(tools, list):
+            raise ValueError(f"Line {line_number} has a 'tools' field that is not a list")
+        assistant_positions = [
+            index for index, message in enumerate(messages)
+            if message["role"] == "assistant"
+        ]
+        if not assistant_positions:
+            raise ValueError(f"Line {line_number} has no assistant message to score")
+        assistant_index = assistant_positions[-1]
+        assistant = messages[assistant_index]
+        answer_text = content_text(assistant.get("content"))
+        tool_calls = assistant.get("tool_calls") or []
+        output_text = "\n".join(part for part in (
+            answer_text, compact_json(tool_calls) if tool_calls else ""
+        ) if part.strip())
+        if not output_text:
+            raise ValueError(f"Line {line_number} has an empty final assistant output")
+        previous_users = [
+            message for message in messages[:assistant_index]
+            if message["role"] == "user"
+        ]
+        question = content_text(previous_users[-1].get("content")) if previous_users else None
+        # A tool call is an action, not a final user-facing answer.
+        if tool_calls or not question or not answer_text.strip():
+            question, answer = None, None
+        else:
+            answer = answer_text
+        context = {"messages": messages}
+        if "tools" in row:
+            context["tools"] = tools
+        return {
+            "line_number": line_number, "format": "messages",
+            "question": question, "answer": answer,
+            "text": compact_json(context),
+            "duplicate_text": compact_json(messages),
+            "perplexity_text": output_text,
+            "judge_context": compact_json(messages[:assistant_index]),
+            "messages": messages, "tools": tools,
+        }
+    if isinstance(row.get("question"), str) and isinstance(row.get("answer"), str):
+        question, answer = row["question"], row["answer"]
+        if not question.strip() or not answer.strip():
+            raise ValueError(f"Line {line_number} has an empty question or answer")
+        text = question + "\n" + answer
+        return {"line_number": line_number, "format": "question_answer",
+                "question": question, "answer": answer, "text": text,
+                "duplicate_text": text, "perplexity_text": answer,
+                "judge_context": None, "messages": None, "tools": None}
+    if isinstance(row.get("text"), str) and row["text"].strip():
+        return {"line_number": line_number, "format": "text",
+                "question": None, "answer": None, "text": row["text"],
+                "duplicate_text": row["text"], "perplexity_text": row["text"],
+                "judge_context": None, "messages": None, "tools": None}
+    raise ValueError(
+        f"Line {line_number} needs OpenAI messages, nonempty question and answer strings, "
+        "or a nonempty text string"
+    )
+
+
+def read_jsonl(path, limit):
+    rows = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON on line {line_number}: {exc}") from exc
+            if not isinstance(row, dict):
+                raise ValueError(f"Line {line_number} must be a JSON object")
+            rows.append(parse_row(row, line_number))
+            if limit is not None and len(rows) >= limit:
+                break
+    return rows
+
+
+def normalize(text):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return " ".join(re.findall(r"\w+", text, flags=re.UNICODE))
+
+
+def mark_duplicates(rows, threshold):
+    """Compare each row to earlier unique representatives (O(n^2) worst case)."""
+    representatives = []
+    exact = {}
+    for row in rows:
+        normalized = normalize(row["duplicate_text"])
+        row["duplicate_type"] = "unique"
+        row["duplicate_of"] = None
+        if normalized in exact:
+            row["duplicate_type"] = "exact"
+            row["duplicate_of"] = exact[normalized]
+            continue
+        for previous, previous_line in representatives:
+            if 2 * min(len(normalized), len(previous)) / max(len(normalized) + len(previous), 1) < threshold:
+                continue
+            matcher = SequenceMatcher(None, normalized, previous, autojunk=False)
+            if matcher.quick_ratio() >= threshold and matcher.ratio() >= threshold:
+                row["duplicate_type"] = "near"
+                row["duplicate_of"] = previous_line
+                break
+        exact[normalized] = row["line_number"]
+        if row["duplicate_type"] == "unique":
+            representatives.append((normalized, row["line_number"]))
+
+
+def post_json(session, base_url, path, payload, api_key, timeout):
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    response = session.post(
+        base_url.rstrip("/") + path, json=payload, headers=headers, timeout=timeout
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def score_perplexity(session, base_url, model, text, api_key, timeout):
+    # echo returns prompt token logprobs; the first token has no preceding context.
+    response = post_json(session, base_url, "/completions", {
+        "model": model, "prompt": text, "max_tokens": 0,
+        "echo": True, "logprobs": 0,
+    }, api_key, timeout)
+    logprobs = response["choices"][0]["logprobs"]["token_logprobs"]
+    values = [value for value in logprobs if value is not None]
+    if not values or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in values):
+        raise ValueError("vLLM returned no usable prompt token log probabilities")
+    return math.exp(-statistics.mean(values)), len(values)
+
+
+def count_context_tokens(tokenizer, row):
+    if row["messages"] is not None and hasattr(tokenizer, "apply_chat_template"):
+        try:
+            options = {"tokenize": True, "add_generation_prompt": False}
+            if row["tools"]:
+                options["tools"] = row["tools"]
+            tokens = tokenizer.apply_chat_template(row["messages"], **options)
+            return len(tokens), "chat_template"
+        except Exception:
+            # Some tokenizers have no chat template or cannot render tool calls.
+            pass
+    return len(tokenizer.encode(row["text"], add_special_tokens=True)), "serialized_text"
+
+
+def judge_alignment(session, base_url, model, question, answer, api_key, timeout,
+                    conversation=None):
+    user_prompt = ""
+    if conversation is not None:
+        user_prompt += f"Conversation before the answer (JSON):\n{conversation}\n\n"
+    user_prompt += f"Question:\n{question}\n\nAnswer:\n{answer}"
+    response = post_json(session, base_url, "/chat/completions", {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": (
+                "Decide whether the answer addresses the question. An answer is aligned "
+                "if it directly responds to the question, including a relevant refusal or "
+                "an explicit statement that the answer is unknown. Do not judge factual "
+                "correctness. Return JSON with a boolean 'aligned' and a short 'reason'."
+            )},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0,
+        "max_tokens": 128,
+        "response_format": {"type": "json_object"},
+    }, api_key, timeout)
+    verdict = json.loads(response["choices"][0]["message"]["content"])
+    if type(verdict.get("aligned")) is not bool:
+        raise ValueError("Judge response must contain a boolean 'aligned'")
+    return verdict["aligned"], str(verdict.get("reason", ""))
+
+
+def describe(values):
+    if not values:
+        return {"count": 0, "mean": None, "median": None, "p95": None, "max": None}
+    ordered = sorted(values)
+    return {"count": len(values), "mean": statistics.mean(values),
+            "median": statistics.median(values),
+            "p95": ordered[math.ceil(0.95 * len(ordered)) - 1], "max": max(values)}
+
+
+def summarize(results):
+    perplexities = [r["perplexity"] for r in results if r["perplexity"] is not None]
+    lengths = [r["context_tokens"] for r in results]
+    aligned = sum(r["aligned"] is True for r in results)
+    misaligned = sum(r["aligned"] is False for r in results)
+    exact = sum(r["duplicate_type"] == "exact" for r in results)
+    near = sum(r["duplicate_type"] == "near" for r in results)
+    return {
+        "sample_count": len(results),
+        "perplexity": describe(perplexities),
+        "alignment": {"evaluated": aligned + misaligned, "aligned": aligned,
+                      "misaligned": misaligned,
+                      "aligned_rate": aligned / (aligned + misaligned) if aligned + misaligned else None,
+                      "errors": sum(any(e.startswith("alignment:") for e in r["errors"]) for r in results)},
+        "diversity": {"unique": len(results) - exact - near,
+                      "exact_duplicates": exact, "near_duplicates": near,
+                      "duplicate_rate": (exact + near) / len(results) if results else None},
+        "context_length": describe(lengths),
+        "perplexity_errors": sum(any(e.startswith("perplexity:") for e in r["errors"]) for r in results),
+    }
+
+
+def save_plots(results, output_dir):
+    def histogram(values, title, xlabel, filename):
+        fig, ax = plt.subplots(figsize=(7, 4))
+        if values:
+            ax.hist(values, bins=min(30, max(1, math.ceil(math.sqrt(len(values))))),
+                    color="#4C78A8", edgecolor="white")
+        else:
+            ax.text(0.5, 0.5, "No values", ha="center", va="center", transform=ax.transAxes)
+        ax.set(title=title, xlabel=xlabel, ylabel="Samples")
+        fig.tight_layout()
+        fig.savefig(output_dir / filename, dpi=150)
+        plt.close(fig)
+
+    def bars(labels, values, title, filename):
+        fig, ax = plt.subplots(figsize=(7, 4))
+        bars = ax.bar(labels, values, color="#4C78A8")
+        ax.bar_label(bars, padding=3)
+        ax.set(title=title, ylabel="Samples", ylim=(0, max(values, default=0) * 1.15 + 1))
+        fig.tight_layout()
+        fig.savefig(output_dir / filename, dpi=150)
+        plt.close(fig)
+
+    histogram([r["perplexity"] for r in results if r["perplexity"] is not None],
+              "Assistant/text perplexity", "Perplexity", "perplexity.png")
+    bars(["Aligned", "Misaligned", "Error", "N/A"], [
+        sum(r["aligned"] is True for r in results),
+        sum(r["aligned"] is False for r in results),
+        sum(any(e.startswith("alignment:") for e in r["errors"]) for r in results),
+        sum(r["aligned"] is None and not any(
+            e.startswith("alignment:") for e in r["errors"]
+        ) for r in results),
+    ], "Question-answer alignment", "alignment.png")
+    bars(["Unique", "Exact duplicate", "Near duplicate"], [
+        sum(r["duplicate_type"] == status for r in results)
+        for status in ("unique", "exact", "near")
+    ], "Diversity", "diversity.png")
+    histogram([r["context_tokens"] for r in results], "Context length",
+              "Tokens", "context_length.png")
+
+
+def evaluate(rows, tokenizer, args):
+    mark_duplicates(rows, args.near_duplicate_threshold)
+    results = []
+    with requests.Session() as session:
+        for index, row in enumerate(rows, 1):
+            context_tokens, tokenization = count_context_tokens(tokenizer, row)
+            result = {
+                "line_number": row["line_number"],
+                "format": row["format"],
+                "context_tokens": context_tokens,
+                "context_tokenization": tokenization,
+                "perplexity": None, "perplexity_scored_tokens": 0,
+                "aligned": None, "alignment_reason": None,
+                "duplicate_type": row["duplicate_type"],
+                "duplicate_of": row["duplicate_of"], "errors": [],
+            }
+            try:
+                result["perplexity"], result["perplexity_scored_tokens"] = score_perplexity(
+                    session, args.base_url, args.model, row["perplexity_text"],
+                    args.api_key, args.timeout
+                )
+            except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
+                result["errors"].append(f"perplexity: {exc}")
+            if row["question"] is not None:
+                try:
+                    result["aligned"], result["alignment_reason"] = judge_alignment(
+                        session, args.judge_base_url or args.base_url, args.judge_model,
+                        row["question"], row["answer"], args.api_key, args.timeout,
+                        row["judge_context"]
+                    )
+                except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
+                    result["errors"].append(f"alignment: {exc}")
+            results.append(result)
+            if index % 10 == 0 or index == len(rows):
+                print(f"Evaluated {index}/{len(rows)} samples", flush=True)
+    return results
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path, help="Input JSONL file")
+    parser.add_argument("--output-dir", type=Path, default=Path("evaluation_output"))
+    parser.add_argument("--limit", type=int, help="Evaluate at most this many nonblank rows")
+    parser.add_argument("--base-url", required=True, help="vLLM OpenAI API base URL, e.g. http://localhost:8000/v1")
+    parser.add_argument("--model", required=True, help="Model name served by vLLM for perplexity")
+    parser.add_argument("--judge-model", required=True, help="Model name served by vLLM for alignment")
+    parser.add_argument("--judge-base-url", help="Optional separate vLLM OpenAI API base URL for the judge")
+    parser.add_argument("--tokenizer", help="Hugging Face tokenizer name or local path; defaults to --model")
+    parser.add_argument("--api-key", default=os.environ.get("VLLM_API_KEY"))
+    parser.add_argument("--timeout", type=float, default=120, help="HTTP request timeout in seconds")
+    parser.add_argument("--near-duplicate-threshold", type=float, default=0.9,
+                        help="Sequence similarity threshold, between 0 and 1 (default: 0.9)")
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be at least 1")
+    if not 0 < args.near_duplicate_threshold <= 1:
+        parser.error("--near-duplicate-threshold must be in (0, 1]")
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    rows = read_jsonl(args.input, args.limit)
+    if not rows:
+        parser.error("input contains no samples")
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer or args.model)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    results = evaluate(rows, tokenizer, args)
+    summary = summarize(results)
+    with (args.output_dir / "per_sample.jsonl").open("w", encoding="utf-8") as handle:
+        for result in results:
+            handle.write(json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n")
+    (args.output_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    save_plots(results, args.output_dir)
+    print(json.dumps(summary, indent=2))
+    print(f"Saved results and PNGs to {args.output_dir.resolve()}")
+    return 1 if summary["perplexity_errors"] or summary["alignment"]["errors"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

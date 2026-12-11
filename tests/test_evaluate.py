@@ -1,0 +1,146 @@
+import json as jsonlib
+import math
+
+import evaluate
+import pytest
+
+
+class FakeTokenizer:
+    def encode(self, text, add_special_tokens=True):
+        assert add_special_tokens
+        return [0] + text.split()
+
+
+class FakeResponse:
+    def __init__(self, data):
+        self.data = data
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.data
+
+
+def fake_post(self, url, json, headers, timeout):
+    assert timeout == 120
+    if url.endswith("/completions") and not url.endswith("/chat/completions"):
+        assert json["echo"] is True and json["logprobs"] == 0
+        assert json["max_tokens"] == 0
+        return FakeResponse({"choices": [{"logprobs": {
+            "token_logprobs": [None, -math.log(2), -math.log(4)]
+        }}]})
+    assert url.endswith("/chat/completions")
+    assert json["response_format"] == {"type": "json_object"}
+    answer = json["messages"][1]["content"].split("Answer:\n", 1)[1]
+    return FakeResponse({"choices": [{"message": {"content": jsonlib.dumps({
+        "aligned": answer.strip() == "Paris.", "reason": "mock verdict"
+    })}}]})
+
+
+def test_end_to_end_with_limit_and_pngs(tmp_path, monkeypatch):
+    input_file = tmp_path / "data.jsonl"
+    input_file.write_text("\n".join([
+        jsonlib.dumps({"question": "Capital of France?", "answer": "Paris."}),
+        jsonlib.dumps({"question": "Capital of France?", "answer": "Paris."}),
+        jsonlib.dumps({"question": "Capital of France?", "answer": "Rome."}),
+        jsonlib.dumps({"text": "This row is past the sample limit"}),
+    ]) + "\n", encoding="utf-8")
+    monkeypatch.setattr(evaluate.AutoTokenizer, "from_pretrained", lambda name: FakeTokenizer())
+    monkeypatch.setattr(evaluate.requests.Session, "post", fake_post)
+    output = tmp_path / "out"
+    exit_code = evaluate.main([
+        str(input_file), "--output-dir", str(output), "--limit", "3",
+        "--base-url", "http://ppl/v1", "--model", "ppl-model",
+        "--judge-base-url", "http://judge/v1", "--judge-model", "judge-model",
+    ])
+    assert exit_code == 0
+    results = [jsonlib.loads(line) for line in (output / "per_sample.jsonl").read_text().splitlines()]
+    summary = jsonlib.loads((output / "summary.json").read_text())
+    assert len(results) == summary["sample_count"] == 3
+    assert results[0]["perplexity"] == pytest.approx(math.sqrt(8))
+    assert results[0]["perplexity_scored_tokens"] == 2
+    assert results[1]["duplicate_type"] == "exact"
+    assert results[1]["duplicate_of"] == 1
+    assert summary["alignment"]["aligned"] == 2
+    assert summary["alignment"]["misaligned"] == 1
+    assert all(result["context_tokens"] > 0 for result in results)
+    for name in ("perplexity", "alignment", "diversity", "context_length"):
+        assert (output / f"{name}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_near_duplicates_and_text_only(tmp_path):
+    input_file = tmp_path / "data.jsonl"
+    input_file.write_text("\n".join([
+        jsonlib.dumps({"text": "The quick brown fox jumps over the lazy dog."}),
+        jsonlib.dumps({"text": "The quick brown fox jumps over a lazy dog."}),
+    ]), encoding="utf-8")
+    rows = evaluate.read_jsonl(input_file, None)
+    evaluate.mark_duplicates(rows, 0.8)
+    assert rows[1]["duplicate_type"] == "near"
+    assert rows[1]["duplicate_of"] == 1
+    assert all(row["question"] is None for row in rows)
+
+
+def test_openai_messages_with_tools(tmp_path, monkeypatch):
+    messages = [
+        {"role": "system", "content": "Answer questions."},
+        {"role": "user", "content": [{"type": "text", "text": "Capital of France?"}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "France: capital Paris"},
+        {"role": "assistant", "content": "Paris."},
+    ]
+    first = {"messages": messages, "tools": [
+        {"type": "function", "function": {"name": "lookup", "description": "first schema"}}
+    ]}
+    second = {"messages": messages, "tools": [
+        {"type": "function", "function": {"name": "lookup", "description": "changed schema"}}
+    ]}
+    tool_only = {"messages": messages[:3], "tools": first["tools"]}
+    input_file = tmp_path / "chat.jsonl"
+    input_file.write_text("\n".join(map(jsonlib.dumps, (first, second, tool_only))), encoding="utf-8")
+    rows = evaluate.read_jsonl(input_file, None)
+
+    assert rows[0]["question"] == "Capital of France?"
+    assert rows[0]["answer"] == rows[0]["perplexity_text"] == "Paris."
+    assert "France: capital Paris" in rows[0]["judge_context"]
+    assert "first schema" in rows[0]["text"]
+    assert "first schema" not in rows[0]["duplicate_text"]
+    assert rows[2]["question"] is None and rows[2]["answer"] is None
+    assert "lookup" in rows[2]["perplexity_text"]
+
+    evaluate.mark_duplicates(rows, 0.9)
+    assert rows[1]["duplicate_type"] == "exact"
+    assert rows[1]["duplicate_of"] == 1
+
+    class ChatTokenizer(FakeTokenizer):
+        def apply_chat_template(self, given_messages, **options):
+            assert given_messages == messages
+            assert options["tools"] == first["tools"]
+            return list(range(42))
+
+    token_count, method = evaluate.count_context_tokens(ChatTokenizer(), rows[0])
+    assert (token_count, method) == (42, "chat_template")
+
+    monkeypatch.setattr(evaluate.requests.Session, "post", fake_post)
+    from types import SimpleNamespace
+    args = SimpleNamespace(near_duplicate_threshold=0.9, base_url="http://ppl/v1",
+                           model="ppl-model", judge_base_url=None, judge_model="judge-model",
+                           api_key=None, timeout=120)
+    results = evaluate.evaluate(rows, FakeTokenizer(), args)
+    assert [result["aligned"] for result in results] == [True, True, None]
+    assert all(result["perplexity"] is not None for result in results)
+    assert all(result["context_tokenization"] == "serialized_text" for result in results)
+
+
+def test_invalid_json_reports_source_line(tmp_path):
+    input_file = tmp_path / "bad.jsonl"
+    input_file.write_text("\n{bad json}\n", encoding="utf-8")
+    try:
+        evaluate.read_jsonl(input_file, None)
+    except ValueError as exc:
+        assert "line 2" in str(exc)
+    else:
+        raise AssertionError("Expected invalid JSON to fail")

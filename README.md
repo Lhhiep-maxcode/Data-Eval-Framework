@@ -1,0 +1,31 @@
+# Data evaluation CLI
+
+Evaluate a JSONL file for perplexity, question-answer alignment, duplicate/near-duplicate content, and token length. Perplexity and alignment use vLLM's OpenAI-compatible API. Duplicate detection uses normalized text and `difflib`; token length uses a Hugging Face tokenizer.
+
+## Input
+
+Each nonblank line is one sample. The preferred format is an OpenAI conversation with `messages` and, optionally, `tools`:
+
+```jsonl
+{"messages":[{"role":"user","content":"What is the capital of France?"},{"role":"assistant","content":"Paris."}],"tools":[]}
+{"messages":[{"role":"user","content":"What is 2 + 2?"},{"role":"assistant","content":"Four."}],"tools":[]}
+```
+
+The script scores the **last assistant message** in each conversation. For perplexity, it uses that message's text and tool calls. For alignment, it compares a final text answer with the latest preceding user message and includes the earlier conversation (including tool results) for the judge. A final assistant tool call without a user-facing answer gets alignment N/A. The `tools` definitions count toward context length, but duplicate detection compares messages without the repeated tool definitions.
+
+Context length uses the tokenizer's chat template with `tools` when available. If the tokenizer cannot render the chat, it counts tokens in a compact JSON serialization of `messages` and `tools`; `context_tokenization` in each result identifies the method. Use the tokenizer and chat template that match your vLLM server for meaningful token counts.
+
+The older `{"question":"...","answer":"..."}` and `{"text":"..."}` rows are also accepted. For question-answer rows, perplexity is computed on the answer alone and context length on `question + "\n" + answer`. Text rows use `text` for both and have alignment N/A. Perplexity is `exp(-mean(prompt token logprob))`; the first token's missing logprob is omitted. It measures likelihood under the chosen model, not answer correctness.
+
+## Run
+
+```powershell
+python -m pip install -r requirements.txt
+python evaluate.py data.jsonl --limit 100 --base-url http://localhost:8000/v1 --model your-perplexity-model --judge-model your-judge-model --tokenizer your-tokenizer --output-dir results
+```
+
+`--tokenizer` defaults to `--model`. If the judge is on another server, use `--judge-base-url http://localhost:8001/v1`. Set `VLLM_API_KEY` or pass `--api-key` when the server requires authentication. `--near-duplicate-threshold` defaults to `0.9`; higher values require closer matches. `--limit` counts nonblank JSONL rows. A vLLM model used for perplexity must support `/v1/completions` with echoed prompt log probabilities. The judge must support `/v1/chat/completions` with JSON object responses.
+
+The output directory contains `per_sample.jsonl`, `summary.json`, and four PNGs: `perplexity.png`, `alignment.png`, `diversity.png`, and `context_length.png`. Each row records the source line number and any metric errors. A failed remote metric is reported as an error rather than a score, and the process exits nonzero after writing the available results.
+
+Near duplicates are grouped against earlier unique rows using normalized text and `SequenceMatcher`. This simple pairwise method is best suited to limited samples and can take quadratic time on large files.
