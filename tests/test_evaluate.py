@@ -80,6 +80,8 @@ def test_near_duplicates_and_text_only(tmp_path):
     assert rows[1]["duplicate_type"] == "near"
     assert rows[1]["duplicate_of"] == 1
     assert all(row["question"] is None for row in rows)
+    evaluate.mark_duplicates(rows, 1)
+    assert rows[1]["duplicate_type"] == "unique"
 
 
 def test_openai_messages_with_tools(tmp_path, monkeypatch):

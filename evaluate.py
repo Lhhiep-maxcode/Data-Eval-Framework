@@ -7,8 +7,8 @@ import os
 import re
 import statistics
 import sys
+import time
 import unicodedata
-from difflib import SequenceMatcher
 from pathlib import Path
 
 import matplotlib
@@ -16,6 +16,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import requests
+from rapidfuzz import fuzz, process
 from transformers import AutoTokenizer
 from tqdm import tqdm
 
@@ -134,8 +135,9 @@ def normalize(text):
 
 
 def mark_duplicates(rows, threshold):
-    """Compare each row to earlier unique representatives (O(n^2) worst case)."""
+    """Find exact matches and fuzzy matches against earlier unique rows."""
     representatives = []
+    representative_lines = []
     exact = {}
     for row in rows:
         normalized = normalize(row["duplicate_text"])
@@ -145,17 +147,18 @@ def mark_duplicates(rows, threshold):
             row["duplicate_type"] = "exact"
             row["duplicate_of"] = exact[normalized]
             continue
-        for previous, previous_line in representatives:
-            if 2 * min(len(normalized), len(previous)) / max(len(normalized) + len(previous), 1) < threshold:
-                continue
-            matcher = SequenceMatcher(None, normalized, previous, autojunk=False)
-            if matcher.quick_ratio() >= threshold and matcher.ratio() >= threshold:
+        if threshold < 1 and representatives:
+            match = process.extractOne(
+                normalized, representatives, scorer=fuzz.ratio,
+                score_cutoff=threshold * 100
+            )
+            if match is not None:
                 row["duplicate_type"] = "near"
-                row["duplicate_of"] = previous_line
-                break
+                row["duplicate_of"] = representative_lines[match[2]]
         exact[normalized] = row["line_number"]
         if row["duplicate_type"] == "unique":
-            representatives.append((normalized, row["line_number"]))
+            representatives.append(normalized)
+            representative_lines.append(row["line_number"])
 
 
 def post_json(session, base_url, path, payload, api_key, timeout):
@@ -294,8 +297,11 @@ def save_plots(results, output_dir):
 
 def evaluate(rows, tokenizer, args):
     print(f"Checking duplicates across {len(rows)} samples...", flush=True)
+    duplicate_start = time.perf_counter()
     mark_duplicates(rows, args.near_duplicate_threshold)
+    print(f"Duplicate check finished in {time.perf_counter() - duplicate_start:.1f}s", flush=True)
     results = []
+    evaluation_start = time.perf_counter()
     interactive = sys.stderr.isatty()
     with requests.Session() as session, tqdm(
         total=len(rows), desc="Evaluating", unit="sample", disable=not interactive
@@ -334,6 +340,7 @@ def evaluate(rows, tokenizer, args):
             progress.update(1)
             if not interactive and (index % 10 == 0 or index == len(rows)):
                 print(f"Evaluated {index}/{len(rows)} samples", flush=True)
+    print(f"Metric evaluation finished in {time.perf_counter() - evaluation_start:.1f}s", flush=True)
     return results
 
 
