@@ -9,6 +9,7 @@ import statistics
 import sys
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import matplotlib
@@ -295,51 +296,64 @@ def save_plots(results, output_dir):
               "Tokens", "context_length.png")
 
 
+def evaluate_sample(row, context_tokens, tokenization, args):
+    result = {
+        "line_number": row["line_number"],
+        "format": row["format"],
+        "context_tokens": context_tokens,
+        "context_tokenization": tokenization,
+        "perplexity": None, "perplexity_scored_tokens": 0,
+        "aligned": None, "alignment_reason": None,
+        "duplicate_type": row["duplicate_type"],
+        "duplicate_of": row["duplicate_of"], "errors": [],
+    }
+    # Each task owns its session; requests.Session is not shared across threads.
+    with requests.Session() as session:
+        try:
+            result["perplexity"], result["perplexity_scored_tokens"] = score_perplexity(
+                session, args.base_url, args.model, row["perplexity_text"],
+                args.api_key, args.timeout
+            )
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
+            result["errors"].append(f"perplexity: {exc}")
+        if row["question"] is not None:
+            try:
+                result["aligned"], result["alignment_reason"] = judge_alignment(
+                    session, args.judge_base_url or args.base_url, args.judge_model,
+                    row["question"], row["answer"], args.api_key, args.timeout,
+                    row["judge_context"]
+                )
+            except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
+                result["errors"].append(f"alignment: {exc}")
+    return result
+
+
 def evaluate(rows, tokenizer, args):
     print(f"Checking duplicates across {len(rows)} samples...", flush=True)
     duplicate_start = time.perf_counter()
     mark_duplicates(rows, args.near_duplicate_threshold)
     print(f"Duplicate check finished in {time.perf_counter() - duplicate_start:.1f}s", flush=True)
-    results = []
+    print(f"Evaluating with {args.workers} concurrent workers...", flush=True)
     evaluation_start = time.perf_counter()
     interactive = sys.stderr.isatty()
-    with requests.Session() as session, tqdm(
+    # Keep tokenizer work on the main thread; only the HTTP calls run concurrently.
+    token_counts = [count_context_tokens(tokenizer, row) for row in rows]
+    results = [None] * len(rows)
+    with ThreadPoolExecutor(max_workers=args.workers) as executor, tqdm(
         total=len(rows), desc="Evaluating", unit="sample", disable=not interactive
     ) as progress:
-        for index, row in enumerate(rows, 1):
-            context_tokens, tokenization = count_context_tokens(tokenizer, row)
-            result = {
-                "line_number": row["line_number"],
-                "format": row["format"],
-                "context_tokens": context_tokens,
-                "context_tokenization": tokenization,
-                "perplexity": None, "perplexity_scored_tokens": 0,
-                "aligned": None, "alignment_reason": None,
-                "duplicate_type": row["duplicate_type"],
-                "duplicate_of": row["duplicate_of"], "errors": [],
-            }
-            progress.set_postfix_str(f"line={row['line_number']} perplexity", refresh=True)
-            try:
-                result["perplexity"], result["perplexity_scored_tokens"] = score_perplexity(
-                    session, args.base_url, args.model, row["perplexity_text"],
-                    args.api_key, args.timeout
-                )
-            except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
-                result["errors"].append(f"perplexity: {exc}")
-            if row["question"] is not None:
-                progress.set_postfix_str(f"line={row['line_number']} alignment", refresh=True)
-                try:
-                    result["aligned"], result["alignment_reason"] = judge_alignment(
-                        session, args.judge_base_url or args.base_url, args.judge_model,
-                        row["question"], row["answer"], args.api_key, args.timeout,
-                        row["judge_context"]
-                    )
-                except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
-                    result["errors"].append(f"alignment: {exc}")
-            results.append(result)
+        futures = {
+            executor.submit(evaluate_sample, row, *token_counts[index], args): index
+            for index, row in enumerate(rows)
+        }
+        for completed, future in enumerate(as_completed(futures), 1):
+            index = futures[future]
+            result = future.result()
+            results[index] = result
+            progress.set_postfix_str(f"last_line={result['line_number']}", refresh=False)
             progress.update(1)
-            if not interactive and (index % 10 == 0 or index == len(rows)):
-                print(f"Evaluated {index}/{len(rows)} samples", flush=True)
+            if not interactive and (completed % 10 == 0 or completed == len(rows)):
+                print(f"Evaluated {completed}/{len(rows)} samples", flush=True)
     print(f"Metric evaluation finished in {time.perf_counter() - evaluation_start:.1f}s", flush=True)
     return results
 
@@ -356,6 +370,8 @@ def main(argv=None):
     parser.add_argument("--tokenizer", help="Hugging Face tokenizer name or local path; defaults to --model")
     parser.add_argument("--api-key", default=os.environ.get("VLLM_API_KEY"))
     parser.add_argument("--timeout", type=float, default=120, help="HTTP request timeout in seconds")
+    parser.add_argument("--workers", type=int, default=4,
+                        help="Concurrent HTTP workers (default: 4; use 1 for sequential requests)")
     parser.add_argument("--near-duplicate-threshold", type=float, default=0.9,
                         help="Sequence similarity threshold, between 0 and 1 (default: 0.9)")
     args = parser.parse_args(argv)
@@ -365,6 +381,8 @@ def main(argv=None):
         parser.error("--near-duplicate-threshold must be in (0, 1]")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
     rows = read_jsonl(args.input, args.limit)
     if not rows:
         parser.error("input contains no samples")

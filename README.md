@@ -26,8 +26,10 @@ python evaluate.py data.jsonl --limit 100 --base-url http://localhost:8000/v1 --
 
 `--tokenizer` defaults to `--model`. If the judge is on another server, use `--judge-base-url http://localhost:8001/v1`. Set `VLLM_API_KEY` or pass `--api-key` when the server requires authentication. `--near-duplicate-threshold` defaults to `0.9`; higher values require closer matches. Set it to `1` for fast exact-only duplicate detection. `--limit` counts nonblank JSONL rows. A vLLM model used for perplexity must support `/v1/completions` with echoed prompt log probabilities. The judge must support `/v1/chat/completions` with JSON object responses.
 
+Remote evaluation uses four concurrent HTTP workers by default. Use `--workers 8` if your vLLM server can handle more simultaneous requests, or `--workers 1` for sequential requests. The tokenizer and duplicate checks run before the remote phase. Results are written in input order even when requests finish out of order.
+
 The output directory contains `per_sample.jsonl`, `summary.json`, and four PNGs: `perplexity.png`, `alignment.png`, `diversity.png`, and `context_length.png`. Each row records the source line number and any metric errors. A failed remote metric is reported as an error rather than a score, and the process exits nonzero after writing the available results.
 
-In a terminal, `tqdm` shows completed samples, speed, ETA, and the current line/metric. When output is redirected to a log, the script prints a progress line every 10 samples.
+In a terminal, `tqdm` shows completed samples, speed, ETA, and the latest completed source line. When output is redirected to a log, the script prints a progress line every 10 completed samples.
 
 Near duplicates are matched against earlier unique rows using RapidFuzz's normalized character similarity. This still has quadratic worst-case comparisons across many unique samples, but the comparisons run in optimized native code. The duplicate check duration is printed before remote evaluation starts.

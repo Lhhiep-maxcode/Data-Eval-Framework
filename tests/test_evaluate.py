@@ -1,5 +1,7 @@
 import json as jsonlib
 import math
+import threading
+from types import SimpleNamespace
 
 import evaluate
 import pytest
@@ -51,6 +53,7 @@ def test_end_to_end_with_limit_and_pngs(tmp_path, monkeypatch):
     output = tmp_path / "out"
     exit_code = evaluate.main([
         str(input_file), "--output-dir", str(output), "--limit", "3",
+        "--workers", "3",
         "--base-url", "http://ppl/v1", "--model", "ppl-model",
         "--judge-base-url", "http://judge/v1", "--judge-model", "judge-model",
     ])
@@ -58,6 +61,7 @@ def test_end_to_end_with_limit_and_pngs(tmp_path, monkeypatch):
     results = [jsonlib.loads(line) for line in (output / "per_sample.jsonl").read_text().splitlines()]
     summary = jsonlib.loads((output / "summary.json").read_text())
     assert len(results) == summary["sample_count"] == 3
+    assert [result["line_number"] for result in results] == [1, 2, 3]
     assert results[0]["perplexity"] == pytest.approx(math.sqrt(8))
     assert results[0]["perplexity_scored_tokens"] == 2
     assert results[1]["duplicate_type"] == "exact"
@@ -127,14 +131,35 @@ def test_openai_messages_with_tools(tmp_path, monkeypatch):
     assert (token_count, method) == (42, "chat_template")
 
     monkeypatch.setattr(evaluate.requests.Session, "post", fake_post)
-    from types import SimpleNamespace
     args = SimpleNamespace(near_duplicate_threshold=0.9, base_url="http://ppl/v1",
                            model="ppl-model", judge_base_url=None, judge_model="judge-model",
-                           api_key=None, timeout=120)
+                           api_key=None, timeout=120, workers=2)
     results = evaluate.evaluate(rows, FakeTokenizer(), args)
     assert [result["aligned"] for result in results] == [True, True, None]
     assert all(result["perplexity"] is not None for result in results)
     assert all(result["context_tokenization"] == "serialized_text" for result in results)
+
+
+def test_remote_requests_run_concurrently(tmp_path, monkeypatch):
+    input_file = tmp_path / "data.jsonl"
+    input_file.write_text("\n".join([
+        jsonlib.dumps({"text": "First sample"}),
+        jsonlib.dumps({"text": "Second sample"}),
+    ]), encoding="utf-8")
+    rows = evaluate.read_jsonl(input_file, None)
+    barrier = threading.Barrier(2)
+
+    def parallel_post(self, url, json, headers, timeout):
+        barrier.wait(timeout=5)
+        return fake_post(self, url, json, headers, timeout)
+
+    monkeypatch.setattr(evaluate.requests.Session, "post", parallel_post)
+    args = SimpleNamespace(near_duplicate_threshold=0.9, base_url="http://ppl/v1",
+                           model="ppl-model", judge_base_url=None, judge_model="judge-model",
+                           api_key=None, timeout=120, workers=2)
+    results = evaluate.evaluate(rows, FakeTokenizer(), args)
+    assert [result["line_number"] for result in results] == [1, 2]
+    assert all(result["perplexity"] is not None for result in results)
 
 
 def test_invalid_json_reports_source_line(tmp_path):
