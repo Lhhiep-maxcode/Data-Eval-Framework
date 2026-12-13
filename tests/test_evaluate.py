@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import evaluate
 import pytest
+import requests
 
 
 class FakeTokenizer:
@@ -130,10 +131,19 @@ def test_openai_messages_with_tools(tmp_path, monkeypatch):
     token_count, method = evaluate.count_context_tokens(ChatTokenizer(), rows[0])
     assert (token_count, method) == (42, "chat_template")
 
+    class BrokenChatTokenizer(FakeTokenizer):
+        def apply_chat_template(self, given_messages, **options):
+            return [1, 2]
+
+    _, method = evaluate.count_context_tokens(BrokenChatTokenizer(), rows[0])
+    assert method == "serialized_text"
+
     monkeypatch.setattr(evaluate.requests.Session, "post", fake_post)
     args = SimpleNamespace(near_duplicate_threshold=0.9, base_url="http://ppl/v1",
                            model="ppl-model", judge_base_url=None, judge_model="judge-model",
-                           api_key=None, timeout=120, workers=2)
+                           api_key=None, timeout=120, workers=2,
+                           perplexity_limit=None, alignment_limit=None,
+                           diversity_limit=None, context_length_limit=None)
     results = evaluate.evaluate(rows, FakeTokenizer(), args)
     assert [result["aligned"] for result in results] == [True, True, None]
     assert all(result["perplexity"] is not None for result in results)
@@ -156,10 +166,62 @@ def test_remote_requests_run_concurrently(tmp_path, monkeypatch):
     monkeypatch.setattr(evaluate.requests.Session, "post", parallel_post)
     args = SimpleNamespace(near_duplicate_threshold=0.9, base_url="http://ppl/v1",
                            model="ppl-model", judge_base_url=None, judge_model="judge-model",
-                           api_key=None, timeout=120, workers=2)
+                           api_key=None, timeout=120, workers=2,
+                           perplexity_limit=None, alignment_limit=None,
+                           diversity_limit=None, context_length_limit=None)
     results = evaluate.evaluate(rows, FakeTokenizer(), args)
     assert [result["line_number"] for result in results] == [1, 2]
     assert all(result["perplexity"] is not None for result in results)
+
+
+def test_independent_metric_limits(tmp_path, monkeypatch):
+    input_file = tmp_path / "data.jsonl"
+    input_file.write_text("\n".join(map(jsonlib.dumps, [
+        {"messages": [
+            {"role": "user", "content": "Find a source"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"type": "function", "function": {"name": "search", "arguments": "{}"}}
+            ]},
+        ], "tools": []},
+        {"question": "Capital of France?", "answer": "Paris."},
+        {"question": "Capital of Germany?", "answer": "Berlin."},
+        {"question": "Capital of Italy?", "answer": "Rome."},
+    ])), encoding="utf-8")
+    monkeypatch.setattr(evaluate.AutoTokenizer, "from_pretrained", lambda name: FakeTokenizer())
+    monkeypatch.setattr(evaluate.requests.Session, "post", fake_post)
+    output = tmp_path / "out"
+    assert evaluate.main([
+        str(input_file), "--output-dir", str(output), "--limit", "4",
+        "--perplexity-limit", "3", "--alignment-limit", "1",
+        "--diversity-limit", "2", "--context-length-limit", "2",
+        "--workers", "2", "--base-url", "http://ppl/v1",
+        "--model", "ppl-model", "--judge-model", "judge-model",
+    ]) == 0
+    results = [jsonlib.loads(line) for line in (output / "per_sample.jsonl").read_text().splitlines()]
+    summary = jsonlib.loads((output / "summary.json").read_text())
+    assert summary["perplexity"]["count"] == 3
+    assert summary["perplexity"]["skipped"] == 1
+    assert summary["alignment"]["evaluated"] == 1
+    assert summary["alignment"]["skipped"] == 2
+    assert summary["alignment"]["not_applicable"] == 1
+    assert summary["diversity"]["evaluated"] == 2
+    assert summary["diversity"]["skipped"] == 2
+    assert summary["context_length"]["count"] == 2
+    assert summary["context_length"]["skipped"] == 2
+    assert results[3]["perplexity_status"] == "skipped"
+    assert results[3]["context_tokens"] is None
+
+
+def test_http_error_shows_server_response():
+    class ErrorResponse:
+        text = '{"error":"prompt too long"}'
+
+        def raise_for_status(self):
+            raise requests.HTTPError("400 Client Error")
+
+    session = SimpleNamespace(post=lambda *args, **kwargs: ErrorResponse())
+    with pytest.raises(requests.HTTPError, match="prompt too long"):
+        evaluate.post_json(session, "http://judge/v1", "/chat/completions", {}, None, 120)
 
 
 def test_invalid_json_reports_source_line(tmp_path):

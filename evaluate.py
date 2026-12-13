@@ -167,7 +167,11 @@ def post_json(session, base_url, path, payload, api_key, timeout):
     response = session.post(
         base_url.rstrip("/") + path, json=payload, headers=headers, timeout=timeout
     )
-    response.raise_for_status()
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        detail = response.text[:500].replace("\n", " ")
+        raise requests.HTTPError(f"{exc}; server response: {detail}", response=response) from exc
     return response.json()
 
 
@@ -191,6 +195,8 @@ def count_context_tokens(tokenizer, row):
             if row["tools"]:
                 options["tools"] = row["tools"]
             tokens = tokenizer.apply_chat_template(row["messages"], **options)
+            if isinstance(tokens, str) or len(tokens) < max(4, len(row["messages"])):
+                raise ValueError("Chat template returned an implausible token count")
             return len(tokens), "chat_template"
         except Exception:
             # Some tokenizers have no chat template or cannot render tool calls.
@@ -219,7 +225,21 @@ def judge_alignment(session, base_url, model, question, answer, api_key, timeout
         "max_tokens": 128,
         "response_format": {"type": "json_object"},
     }, api_key, timeout)
-    verdict = json.loads(response["choices"][0]["message"]["content"])
+    choice = response["choices"][0]
+    message = choice["message"]
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError(
+            f"Judge returned empty content (finish_reason={choice.get('finish_reason')}, "
+            f"reasoning_content={bool(message.get('reasoning_content'))})"
+        )
+    try:
+        verdict = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Judge returned invalid JSON (finish_reason={choice.get('finish_reason')}): "
+            f"{content[:200]!r}"
+        ) from exc
     if type(verdict.get("aligned")) is not bool:
         raise ValueError("Judge response must contain a boolean 'aligned'")
     return verdict["aligned"], str(verdict.get("reason", ""))
@@ -236,22 +256,33 @@ def describe(values):
 
 def summarize(results):
     perplexities = [r["perplexity"] for r in results if r["perplexity"] is not None]
-    lengths = [r["context_tokens"] for r in results]
+    lengths = [r["context_tokens"] for r in results if r["context_tokens"] is not None]
     aligned = sum(r["aligned"] is True for r in results)
     misaligned = sum(r["aligned"] is False for r in results)
     exact = sum(r["duplicate_type"] == "exact" for r in results)
     near = sum(r["duplicate_type"] == "near" for r in results)
+    alignment_errors = [e for r in results for e in r["errors"] if e.startswith("alignment:")]
+    perplexity_summary = describe(perplexities)
+    perplexity_summary["skipped"] = sum(r["perplexity_status"] == "skipped" for r in results)
+    context_summary = describe(lengths)
+    context_summary["skipped"] = len(results) - len(lengths)
+    diversity_count = sum(r["duplicate_type"] != "skipped" for r in results)
     return {
         "sample_count": len(results),
-        "perplexity": describe(perplexities),
+        "perplexity": perplexity_summary,
         "alignment": {"evaluated": aligned + misaligned, "aligned": aligned,
                       "misaligned": misaligned,
                       "aligned_rate": aligned / (aligned + misaligned) if aligned + misaligned else None,
-                      "errors": sum(any(e.startswith("alignment:") for e in r["errors"]) for r in results)},
-        "diversity": {"unique": len(results) - exact - near,
+                      "errors": len(alignment_errors),
+                      "skipped": sum(r["alignment_status"] == "skipped" for r in results),
+                      "not_applicable": sum(r["alignment_status"] == "not_applicable" for r in results),
+                      "error_examples": list(dict.fromkeys(alignment_errors))[:3]},
+        "diversity": {"evaluated": diversity_count,
+                      "unique": diversity_count - exact - near,
                       "exact_duplicates": exact, "near_duplicates": near,
-                      "duplicate_rate": (exact + near) / len(results) if results else None},
-        "context_length": describe(lengths),
+                      "duplicate_rate": (exact + near) / diversity_count if diversity_count else None,
+                      "skipped": len(results) - diversity_count},
+        "context_length": context_summary,
         "perplexity_errors": sum(any(e.startswith("perplexity:") for e in r["errors"]) for r in results),
     }
 
@@ -280,80 +311,112 @@ def save_plots(results, output_dir):
 
     histogram([r["perplexity"] for r in results if r["perplexity"] is not None],
               "Assistant/text perplexity", "Perplexity", "perplexity.png")
-    bars(["Aligned", "Misaligned", "Error", "N/A"], [
+    bars(["Aligned", "Misaligned", "Error", "N/A", "Skipped"], [
         sum(r["aligned"] is True for r in results),
         sum(r["aligned"] is False for r in results),
         sum(any(e.startswith("alignment:") for e in r["errors"]) for r in results),
-        sum(r["aligned"] is None and not any(
-            e.startswith("alignment:") for e in r["errors"]
-        ) for r in results),
+        sum(r["alignment_status"] == "not_applicable" for r in results),
+        sum(r["alignment_status"] == "skipped" for r in results),
     ], "Question-answer alignment", "alignment.png")
     bars(["Unique", "Exact duplicate", "Near duplicate"], [
         sum(r["duplicate_type"] == status for r in results)
         for status in ("unique", "exact", "near")
     ], "Diversity", "diversity.png")
-    histogram([r["context_tokens"] for r in results], "Context length",
+    histogram([r["context_tokens"] for r in results if r["context_tokens"] is not None], "Context length",
               "Tokens", "context_length.png")
 
 
-def evaluate_sample(row, context_tokens, tokenization, args):
+def evaluate_sample(row, context_tokens, tokenization, run_perplexity, run_alignment, args):
     result = {
         "line_number": row["line_number"],
         "format": row["format"],
         "context_tokens": context_tokens,
         "context_tokenization": tokenization,
         "perplexity": None, "perplexity_scored_tokens": 0,
+        "perplexity_status": "error" if run_perplexity else "skipped",
         "aligned": None, "alignment_reason": None,
+        "alignment_status": (
+            "not_applicable" if row["question"] is None else
+            "error" if run_alignment else "skipped"
+        ),
         "duplicate_type": row["duplicate_type"],
         "duplicate_of": row["duplicate_of"], "errors": [],
     }
+    if not run_perplexity and not run_alignment:
+        return result
     # Each task owns its session; requests.Session is not shared across threads.
     with requests.Session() as session:
-        try:
-            result["perplexity"], result["perplexity_scored_tokens"] = score_perplexity(
-                session, args.base_url, args.model, row["perplexity_text"],
-                args.api_key, args.timeout
-            )
-        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
-            result["errors"].append(f"perplexity: {exc}")
-        if row["question"] is not None:
+        if run_perplexity:
+            try:
+                result["perplexity"], result["perplexity_scored_tokens"] = score_perplexity(
+                    session, args.base_url, args.model, row["perplexity_text"],
+                    args.api_key, args.timeout
+                )
+                result["perplexity_status"] = "evaluated"
+            except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, OverflowError) as exc:
+                result["errors"].append(f"perplexity: {exc}")
+        if run_alignment:
             try:
                 result["aligned"], result["alignment_reason"] = judge_alignment(
                     session, args.judge_base_url or args.base_url, args.judge_model,
                     row["question"], row["answer"], args.api_key, args.timeout,
                     row["judge_context"]
                 )
+                result["alignment_status"] = "evaluated"
             except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
                 result["errors"].append(f"alignment: {exc}")
     return result
 
 
 def evaluate(rows, tokenizer, args):
-    print(f"Checking duplicates across {len(rows)} samples...", flush=True)
+    diversity_count = min(len(rows), args.diversity_limit) if args.diversity_limit is not None else len(rows)
+    for row in rows:
+        row["duplicate_type"] = "skipped"
+        row["duplicate_of"] = None
+    print(f"Checking duplicates across {diversity_count} samples...", flush=True)
     duplicate_start = time.perf_counter()
-    mark_duplicates(rows, args.near_duplicate_threshold)
+    mark_duplicates(rows[:diversity_count], args.near_duplicate_threshold)
     print(f"Duplicate check finished in {time.perf_counter() - duplicate_start:.1f}s", flush=True)
-    print(f"Evaluating with {args.workers} concurrent workers...", flush=True)
     evaluation_start = time.perf_counter()
     interactive = sys.stderr.isatty()
     # Keep tokenizer work on the main thread; only the HTTP calls run concurrently.
-    token_counts = [count_context_tokens(tokenizer, row) for row in rows]
+    context_count = min(len(rows), args.context_length_limit) if args.context_length_limit is not None else len(rows)
+    print(f"Counting context length for {context_count} samples...", flush=True)
+    token_counts = [
+        count_context_tokens(tokenizer, row) if index < context_count else (None, None)
+        for index, row in enumerate(rows)
+    ]
     results = [None] * len(rows)
+    alignment_selected = 0
+    selections = []
+    for index, row in enumerate(rows):
+        run_perplexity = args.perplexity_limit is None or index < args.perplexity_limit
+        run_alignment = row["question"] is not None and (
+            args.alignment_limit is None or alignment_selected < args.alignment_limit
+        )
+        if run_alignment:
+            alignment_selected += 1
+        selections.append((run_perplexity, run_alignment))
+    remote_count = sum(any(selection) for selection in selections)
+    print(f"Evaluating {remote_count} samples with {args.workers} concurrent workers...", flush=True)
     with ThreadPoolExecutor(max_workers=args.workers) as executor, tqdm(
-        total=len(rows), desc="Evaluating", unit="sample", disable=not interactive
+        total=remote_count, desc="Evaluating", unit="sample", disable=not interactive
     ) as progress:
-        futures = {
-            executor.submit(evaluate_sample, row, *token_counts[index], args): index
-            for index, row in enumerate(rows)
-        }
+        futures = {}
+        for index, row in enumerate(rows):
+            arguments = (row, *token_counts[index], *selections[index], args)
+            if any(selections[index]):
+                futures[executor.submit(evaluate_sample, *arguments)] = index
+            else:
+                results[index] = evaluate_sample(*arguments)
         for completed, future in enumerate(as_completed(futures), 1):
             index = futures[future]
             result = future.result()
             results[index] = result
             progress.set_postfix_str(f"last_line={result['line_number']}", refresh=False)
             progress.update(1)
-            if not interactive and (completed % 10 == 0 or completed == len(rows)):
-                print(f"Evaluated {completed}/{len(rows)} samples", flush=True)
+            if not interactive and (completed % 10 == 0 or completed == remote_count):
+                print(f"Evaluated {completed}/{remote_count} remote samples", flush=True)
     print(f"Metric evaluation finished in {time.perf_counter() - evaluation_start:.1f}s", flush=True)
     return results
 
@@ -363,6 +426,14 @@ def main(argv=None):
     parser.add_argument("input", type=Path, help="Input JSONL file")
     parser.add_argument("--output-dir", type=Path, default=Path("evaluation_output"))
     parser.add_argument("--limit", type=int, help="Evaluate at most this many nonblank rows")
+    parser.add_argument("--perplexity-limit", type=int,
+                        help="Score perplexity for at most this many loaded rows")
+    parser.add_argument("--alignment-limit", type=int,
+                        help="Judge at most this many eligible question-answer rows")
+    parser.add_argument("--diversity-limit", type=int,
+                        help="Check duplicates among at most this many loaded rows")
+    parser.add_argument("--context-length-limit", type=int,
+                        help="Count tokens for at most this many loaded rows")
     parser.add_argument("--base-url", required=True, help="vLLM OpenAI API base URL, e.g. http://localhost:8000/v1")
     parser.add_argument("--model", required=True, help="Model name served by vLLM for perplexity")
     parser.add_argument("--judge-model", required=True, help="Model name served by vLLM for alignment")
@@ -377,6 +448,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")
+    for name in ("perplexity_limit", "alignment_limit", "diversity_limit", "context_length_limit"):
+        value = getattr(args, name)
+        if value is not None and value < 0:
+            parser.error(f"--{name.replace('_', '-')} must be at least 0")
     if not 0 < args.near_duplicate_threshold <= 1:
         parser.error("--near-duplicate-threshold must be in (0, 1]")
     if args.timeout <= 0:
