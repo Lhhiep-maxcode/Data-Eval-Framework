@@ -1,4 +1,113 @@
-# Data evaluation CLI
+# Data utilities
+
+This repository has two JSONL tools:
+
+- `data_sampling.py` samples OpenAI-format conversations from multiple sources using a YAML plan.
+- `evaluate.py` measures dataset quality with local checks and optional vLLM calls.
+
+## Install
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+## Sample data
+
+Edit [sampling.yaml](sampling.yaml), then run:
+
+```bash
+python data_sampling.py sampling.yaml --global-workers 2 --micro-workers 4
+```
+
+The config argument defaults to `sampling.yaml`. Set `global_workers` and `micro_workers` in the YAML file, or override them with the two CLI flags. Relative paths in the YAML file are resolved from the YAML file's directory. The command prints the persistent log path when sampling begins.
+
+The sampler appends timestamped progress to `log_path`, including each source's start and finish, eligible and selected counts, periodic processed-row totals, and errors. The `tqdm` bars remain visible in the terminal. To watch the log while the sampler runs, use `tail -f sampled_data/sampling.log` in Bash or `Get-Content sampled_data/sampling.log -Wait` in PowerShell.
+
+### Percentage mode
+
+```yaml
+summary_path: sampled_data/sampling_summary.json
+log_path: sampled_data/sampling.log
+log_interval_seconds: 30
+tokenizer: /path/to/tokenizer
+mode: percentage
+total_samples: 1000
+seed: 42
+global_workers: 2
+micro_workers: 4
+sources:
+  - input_path: 'data/source_a/**/*.jsonl'
+    output_path: sampled_data/source_a.jsonl
+    no_think: 30
+    think: 20
+    min_context_length: -1
+    max_context_length: 8192
+  - input_path: data/source_b.jsonl
+    output_path: sampled_data/source_b.jsonl
+    no_think: 25
+    think: 25
+    min_context_length: 128
+    max_context_length: -1
+```
+
+The four percentages add to **100**. The tool selects 1,000 rows total: 300 non-thinking and 200 thinking from source A, plus 250 of each from source B. A glob's quota applies across all files it matches, and its selected rows are merged into that source's single `output_path`. If a percentage produces a fractional row count, the tool uses largest-remainder rounding so the final counts still add to `total_samples`.
+
+### Absolute mode
+
+Change `mode` to `absolute` and replace percentages with counts:
+
+```yaml
+summary_path: sampled_data/sampling_summary.json
+log_path: sampled_data/sampling.log
+log_interval_seconds: 30
+mode: absolute
+total_samples: 1000
+seed: 42
+global_workers: 2
+micro_workers: 4
+sources:
+  - input_path: 'data/source_a/**/*.jsonl'
+    output_path: sampled_data/source_a.jsonl
+    no_think: 300
+    think: 200
+    min_context_length: -1
+    max_context_length: -1
+  - input_path: data/source_b.jsonl
+    output_path: sampled_data/source_b.jsonl
+    no_think: 250
+    think: 250
+    min_context_length: -1
+    max_context_length: -1
+```
+
+The four counts must add to **1,000**. No tokenizer is needed when every context bound is `-1`.
+
+### Sampling YAML fields
+
+| Field | Meaning |
+| --- | --- |
+| `summary_path` | JSON summary path; default `sampling_summary.json` beside the YAML file |
+| `log_path` | Append-only progress log path; default `sampling.log` beside the YAML file |
+| `log_interval_seconds` | Heartbeat interval for progress in both scans; positive number, default `30` |
+| `tokenizer` | Hugging Face tokenizer ID or local directory; required when any context bound is active |
+| `mode` | `percentage` or `absolute` |
+| `total_samples` | Required positive integer in both modes; the output always has exactly this many rows or the run fails |
+| `seed` | Integer random seed for repeatable sampling; default `42` |
+| `global_workers` | Maximum source entries processed simultaneously; default `1`; override with CLI `--global-workers N` |
+| `micro_workers` | Processing lanes for each active source; default `1`; override with CLI `--micro-workers N` |
+| `sources` | List of source entries; each entry has its own input and output path |
+| `sources[].input_path` | One JSONL file or a recursive glob matching several JSONL files |
+| `sources[].output_path` | One concrete `.jsonl` file for all sampled rows from that source entry |
+| `sources[].think` | Thinking quota: percent of total in percentage mode, row count in absolute mode |
+| `sources[].no_think` | Non-thinking quota: percent of total or row count |
+| `sources[].min_context_length` | Inclusive minimum tokens after the chat template; `-1` disables the minimum; default `-1` |
+| `sources[].max_context_length` | Inclusive maximum tokens after the chat template; `-1` disables the maximum; default `-1` |
+
+A sample is thinking when any message has nonempty `reasoning_content` or contains `</think>` in `content`. The sampler checks each row's `messages` and optional `tools` fields. When a context bound is active, it uses `tokenizer.apply_chat_template(..., tokenize=True)` and passes the `tools` definitions; a tokenizer without a working chat template causes an error. Filtering happens before quotas are filled. If too few rows survive for any source and thinking category, the run fails before creating output files. The tool scans input twice: first to count eligible rows, then to write the selected rows. Both scans can run multiple source entries at once; each active source processes its own file chunks in parallel. With `global_workers: 2` and `micro_workers: 4`, up to eight processing lanes run at once. If there are fewer than two source entries, fewer lanes are active. Each process using context filters loads its own tokenizer, so choose counts that fit available memory. Output stays in source order and is repeatable for the same seed, regardless of worker counts.
+
+For example, `input_path: '/datasets/legal/**/*.jsonl'` and `output_path: '/results/legal.jsonl'` combine selected rows from every matching input file into `/results/legal.jsonl`. Input files are read in sorted path order, and selected rows preserve that order. Each source entry needs a distinct output file; overlapping input patterns and outputs that overwrite any input are rejected. The tool replaces the configured output files and summary file. The summary records eligible and selected counts, the matched input files, and each source's output path.
+
+## Evaluate data
 
 `evaluate.py` evaluates JSONL datasets with five metrics:
 
@@ -10,15 +119,9 @@
 | Context length | Number of tokens in the conversation, including `tools` definitions | Local Hugging Face tokenizer |
 | Thinking | Percentage of samples with reasoning markers | Local rules; no LLM |
 
-## Install
-
-```bash
-python -m pip install -r requirements.txt
-```
-
 All commands below are single-line examples that work in Bash and PowerShell. Replace `data.jsonl`, URLs, model names, and tokenizer paths with your own values. Run `python evaluate.py --help` to see the CLI help.
 
-## Input files
+### Input files
 
 Each nonblank line must be one JSON object. The main input format is an OpenAI conversation with `messages` and an optional `tools` list:
 
@@ -37,7 +140,7 @@ python evaluate.py '/path/to/dataset/**/*.jsonl' --local-only --tokenizer /path/
 
 Files are processed in sorted path order, with duplicate file paths removed. `--limit` applies across all files. Each output row records its `source_file` and `line_number`.
 
-## Choose a mode
+### Choose a mode
 
 | Mode | Flag | vLLM needed? | Tokenizer needed? | Best for |
 | --- | --- | --- | --- | --- |
@@ -48,7 +151,7 @@ Files are processed in sorted path order, with duplicate file paths removed. `--
 
 The three local modes process JSONL in chunks. Full evaluation loads the selected rows into memory before running the metrics. The three mode flags are mutually exclusive.
 
-### 1. Run all five metrics
+#### 1. Run all five metrics
 
 ```bash
 python evaluate.py data.jsonl --limit 100 --base-url http://localhost:8000/v1 --model DeepSeek-V4.1-Flash-1017 --judge-model DeepSeek-V4.1-Flash-1017 --tokenizer /path/to/matching-tokenizer --output-dir results
@@ -62,7 +165,7 @@ If the judge is served at another endpoint, add `--judge-base-url`:
 python evaluate.py data.jsonl --base-url http://perplexity-server:8000/v1 --model perplexity-model --judge-base-url http://judge-server:8000/v1 --judge-model judge-model --tokenizer /path/to/perplexity-model --output-dir results
 ```
 
-### 2. Use different sample counts for each metric
+#### 2. Use different sample counts for each metric
 
 ```bash
 python evaluate.py data.jsonl --limit 10000 --perplexity-limit 10000 --alignment-limit 100 --diversity-limit 1000 --context-length-limit 10000 --thinking-limit 10000 --base-url http://localhost:8000/v1 --model my-model --judge-model my-judge --tokenizer /path/to/tokenizer --output-dir sampled_results
@@ -70,7 +173,7 @@ python evaluate.py data.jsonl --limit 10000 --perplexity-limit 10000 --alignment
 
 Here, at most 10,000 rows are loaded. Perplexity, context length, and thinking use up to 10,000 rows; diversity uses the first 1,000; alignment judges the first 100 *eligible* question-answer rows. A metric limit of `0` skips that metric. An omitted metric limit uses all rows selected by `--limit`.
 
-### 3. Measure context length only
+#### 3. Measure context length only
 
 ```bash
 python evaluate.py data.jsonl --context-only --tokenizer /path/to/tokenizer --context-workers 4 --output-dir context_results
@@ -78,7 +181,7 @@ python evaluate.py data.jsonl --context-only --tokenizer /path/to/tokenizer --co
 
 This does not call vLLM. `--context-workers 4` starts four processes, each loading its own tokenizer. Remove `--context-workers` to use one process. Add `--limit 10000` to measure only the first 10,000 nonblank rows.
 
-### 4. Measure thinking percentage only
+#### 4. Measure thinking percentage only
 
 ```bash
 python evaluate.py data.jsonl --thinking-only --thinking-workers 8 --output-dir thinking_results
@@ -86,7 +189,7 @@ python evaluate.py data.jsonl --thinking-only --thinking-workers 8 --output-dir 
 
 This needs no model, tokenizer, or vLLM server. A sample is **thinking** when any message has nonempty `reasoning_content` or contains the literal `</think>` in `content`. Whitespace-only reasoning content is empty. The match for `</think>` is case-sensitive. Samples with both markers count once as thinking, while the two marker counts are also reported separately. Add `--limit 10000` to inspect a subset.
 
-### 5. Measure context length and thinking together
+#### 5. Measure context length and thinking together
 
 ```bash
 python evaluate.py data.jsonl --local-only --tokenizer /path/to/tokenizer --context-workers 4 --output-dir local_results
@@ -94,7 +197,7 @@ python evaluate.py data.jsonl --local-only --tokenizer /path/to/tokenizer --cont
 
 This reads each row once and computes both metrics in the same worker processes. It makes no vLLM requests. In this mode, `--context-workers` controls both checks; `--thinking-workers` does not apply. You can also set separate limits, for example `--context-length-limit 10000 --thinking-limit 50000`.
 
-### 6. Run only perplexity, alignment, or diversity
+#### 6. Run only perplexity, alignment, or diversity
 
 The remaining single-metric cases use full mode. Full mode still requires `--base-url`, `--model`, and `--judge-model` even when their metric limits are `0`. A skipped metric makes no corresponding vLLM request. Set `--context-length-limit 0` to avoid loading a tokenizer.
 
@@ -118,9 +221,9 @@ python evaluate.py data.jsonl --limit 10000 --base-url http://localhost:8000/v1 
 
 The diversity-only command makes no HTTP requests, so `--base-url`, `--model`, and `--judge-model` can be placeholders. Remove `--near-duplicate-threshold 1` to also search for near duplicates at the default threshold of `0.9`.
 
-## Flag reference
+### Flag reference
 
-### Input, output, and limits
+#### Input, output, and limits
 
 | Argument | Meaning | Default |
 | --- | --- | --- |
@@ -135,7 +238,7 @@ The diversity-only command makes no HTTP requests, so `--base-url`, `--model`, a
 
 In `--context-only` and `--thinking-only`, the corresponding metric limit also stops the file scan. In `--local-only`, the scan stops once both requested metric limits are reached. If either local metric limit is omitted, that metric runs over the entire dataset unless `--limit` is set.
 
-### Evaluation modes and workers
+#### Evaluation modes and workers
 
 | Flag | Meaning | Default |
 | --- | --- | --- |
@@ -146,9 +249,9 @@ In `--context-only` and `--thinking-only`, the corresponding metric limit also s
 | `--thinking-workers N` | Processes for `--thinking-only`; in full mode, used for thinking when at least 1,000 rows are selected | `4` |
 | `--workers N` | Concurrent HTTP workers in full mode; threads, not processes | `4` |
 
-Worker counts must be at least 1. More tokenizer workers use more memory because each process loads its own tokenizer. `--workers` only affects vLLM requests.
+Worker counts must be at least 1. More tokenizer workers use more memory because each process loads its own tokenizer. In `evaluate.py`, `--workers` only affects vLLM requests. The sampler uses `--global-workers` and `--micro-workers`.
 
-### vLLM, tokenizer, and duplicate matching
+#### vLLM, tokenizer, and duplicate matching
 
 | Flag | Meaning | Default |
 | --- | --- | --- |
@@ -164,7 +267,7 @@ Worker counts must be at least 1. More tokenizer workers use more memory because
 
 The perplexity server must support echoed prompt log probabilities on `/v1/completions`. The judge must support JSON responses on `/v1/chat/completions`. If the judge uses a separate server, `--api-key` is sent to both servers.
 
-## Reading the results
+### Reading the results
 
 Every mode writes `summary.json` with aggregate counts and `per_sample.jsonl` with one result per selected row. The PNG files depend on the mode:
 
@@ -179,7 +282,7 @@ In full mode, `summary.json` reports metric counts, averages or rates, skipped r
 
 The terminal shows progress with `tqdm`. With `--limit`, streaming modes can show a percentage and ETA. Without `--limit`, they show the processed count and rate because the total row count is unknown. Full mode shows separate stages for thinking, duplicates, token counting, and remote evaluation.
 
-## How each metric is calculated
+### How each metric is calculated
 
 - **Perplexity:** Scores the final assistant output, or the `answer`/`text` field in the older formats. It computes `exp(-mean(prompt token log probability))`, omitting the first token when its log probability is unavailable. This is a likelihood measure, not a correctness score.
 - **Alignment:** The judge checks whether the final text answer addresses the latest previous user question. A relevant refusal or explicit statement that the answer is unknown can count as aligned. Tool calls without a final text answer are N/A. Judge errors appear in the output, and full mode exits with a nonzero status if any remote metric fails.

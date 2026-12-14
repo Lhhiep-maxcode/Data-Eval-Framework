@@ -1,0 +1,25 @@
+# Paths are relative to this YAML file. Replace the example paths and tokenizer.
+summary_path: sampled_data/sampling_summary.json
+log_path: sampled_data/sampling.log
+log_interval_seconds: 30   # write a progress heartbeat every 30 seconds
+tokenizer: /path/to/tokenizer
+mode: percentage             # percentage or absolute
+total_samples: 1000           # required in both modes
+seed: 42
+global_workers: 2          # source entries processed at the same time
+micro_workers: 4           # processing lanes per active source (up to 2 x 4)
+
+sources:
+  - input_path: data/source_a/**/*.jsonl
+    output_path: sampled_data/source_a.jsonl
+    no_think: 30               # 30% of total_samples
+    think: 20                  # 20% of total_samples
+    min_context_length: -1     # -1 disables this bound
+    max_context_length: 8192   # inclusive token count after chat template
+
+  - input_path: data/source_b.jsonl
+    output_path: sampled_data/source_b.jsonl
+    no_think: 25
+    think: 25
+    min_context_length: 128
+    max_context_length: -1
