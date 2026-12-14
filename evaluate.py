@@ -435,6 +435,38 @@ def count_jsonl_context_chunk(chunk):
     return results
 
 
+def count_and_classify_jsonl_chunk(chunk):
+    results = []
+    for source_file, line_number, line, run_context, run_thinking in chunk:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in {source_file} line {line_number}: {exc}") from exc
+        if not isinstance(record, dict):
+            raise ValueError(f"{source_file} line {line_number} must be a JSON object")
+        token_count, method = None, None
+        if run_context:
+            try:
+                row = context_row_from_record(record, line_number)
+            except ValueError as exc:
+                raise ValueError(f"{source_file}: {exc}") from exc
+            token_count, method = count_context_tokens(_CONTEXT_TOKENIZER, row)
+        if run_thinking:
+            messages = record.get("messages")
+            if "messages" in record and (
+                not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages)
+            ):
+                raise ValueError(f"{source_file} line {line_number} needs a list of OpenAI messages")
+            thinking = classify_thinking(messages)
+        else:
+            thinking = {"thinking": None, "thinking_status": "skipped",
+                        "reasoning_content_present": False, "think_tag_present": False}
+        results.append({"source_file": source_file, "line_number": line_number,
+                        "context_tokens": token_count, "context_tokenization": method,
+                        **thinking})
+    return results
+
+
 def count_context_rows(rows, tokenizer, tokenizer_name, workers, selected_count):
     token_counts = [(None, None)] * len(rows)
     if selected_count == 0:
@@ -779,6 +811,65 @@ def evaluate_context_only(args):
     return 0
 
 
+def evaluate_local_only(args):
+    limit = args.limit
+    if args.context_length_limit is not None and args.thinking_limit is not None:
+        selected = max(args.context_length_limit, args.thinking_limit)
+        limit = min(limit, selected) if limit is not None else selected
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    lengths = []
+    counts = thinking_counts([])
+    sample_count = 0
+    print(f"Checking context length and thinking with {args.context_workers} process(es)...",
+          flush=True)
+
+    def input_chunks():
+        index = 0
+        for chunk in iter_jsonl_line_chunks(args.input, limit, chunk_size=32):
+            selected_chunk = []
+            for source_file, line_number, line in chunk:
+                run_context = args.context_length_limit is None or index < args.context_length_limit
+                run_thinking = args.thinking_limit is None or index < args.thinking_limit
+                selected_chunk.append((source_file, line_number, line, run_context, run_thinking))
+                index += 1
+            yield selected_chunk
+
+    with (args.output_dir / "per_sample.jsonl").open("w", encoding="utf-8") as handle, tqdm(
+        total=limit, desc="Checking local metrics", unit="sample",
+        mininterval=1.0, dynamic_ncols=True
+    ) as progress:
+        def write_results(chunks):
+            nonlocal sample_count
+            for chunk in chunks:
+                for result in chunk:
+                    handle.write(json.dumps(result, ensure_ascii=False) + "\n")
+                    if result["context_tokens"] is not None:
+                        lengths.append(result["context_tokens"])
+                    add_thinking_count(counts, result)
+                    sample_count += 1
+                    progress.update(1)
+
+        if args.context_workers == 1:
+            init_context_tokenizer(args.tokenizer or args.model)
+            write_results(map(count_and_classify_jsonl_chunk, input_chunks()))
+        else:
+            with Pool(processes=args.context_workers, initializer=init_context_tokenizer,
+                      initargs=(args.tokenizer or args.model,)) as pool:
+                write_results(pool.imap(count_and_classify_jsonl_chunk, input_chunks(), chunksize=1))
+    context_stats = describe(lengths)
+    context_stats["skipped"] = sample_count - len(lengths)
+    summary = {"sample_count": sample_count, "file_count": len(args.input),
+               "context_length": context_stats, "thinking": thinking_summary(counts)}
+    (args.output_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    save_histogram(lengths, "Context length", "Tokens", "context_length.png", args.output_dir)
+    save_thinking_plot(summary["thinking"], args.output_dir)
+    print(json.dumps(summary, indent=2))
+    print(f"Saved local results to {args.output_dir.resolve()}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", nargs="+", help="JSONL files or quoted glob patterns")
@@ -801,6 +892,8 @@ def main(argv=None):
                              help="Stream thinking evaluation without vLLM or a tokenizer")
     local_modes.add_argument("--context-only", action="store_true",
                              help="Stream context-length evaluation without vLLM")
+    local_modes.add_argument("--local-only", action="store_true",
+                             help="Stream context-length and thinking evaluation without vLLM")
     parser.add_argument("--thinking-workers", type=int, default=4,
                         help="Processes for large thinking evaluations (default: 4)")
     parser.add_argument("--base-url", help="vLLM OpenAI API base URL, e.g. http://localhost:8000/v1")
@@ -843,6 +936,10 @@ def main(argv=None):
         if not (args.tokenizer or args.model):
             parser.error("--tokenizer or --model is required with --context-only")
         return evaluate_context_only(args)
+    if args.local_only:
+        if not (args.tokenizer or args.model):
+            parser.error("--tokenizer or --model is required with --local-only")
+        return evaluate_local_only(args)
     for name in ("base_url", "model", "judge_model"):
         if not getattr(args, name):
             parser.error(f"--{name.replace('_', '-')} is required for full evaluation")

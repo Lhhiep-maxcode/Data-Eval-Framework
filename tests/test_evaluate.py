@@ -290,7 +290,7 @@ def test_context_token_count_uses_worker_processes(tmp_path, capsys):
         {"text": "hello world"},
         {"messages": [
             {"role": "user", "content": "hello"},
-            {"role": "assistant", "content": "world"},
+            {"role": "assistant", "reasoning_content": "why", "content": "world </think>"},
         ], "tools": [{"type": "function", "function": {"name": "again"}}]},
         {"text": "world again"},
     ]
@@ -324,6 +324,39 @@ def test_context_token_count_uses_worker_processes(tmp_path, capsys):
     assert context_summary["context_length"]["count"] == 2
     assert (context_output / "context_length.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert "Counting tokens" in capsys.readouterr().err
+
+    local_output = tmp_path / "local_only"
+    assert evaluate.main([
+        str(input_file), "--local-only", "--tokenizer", str(tokenizer_dir),
+        "--context-workers", "2", "--output-dir", str(local_output),
+    ]) == 0
+    local_results = [jsonlib.loads(line) for line in
+                     (local_output / "per_sample.jsonl").read_text().splitlines()]
+    local_summary = jsonlib.loads((local_output / "summary.json").read_text())
+    assert [result["context_tokens"] for result in local_results] == expected
+    assert [result["thinking"] for result in local_results] == [None, True, None]
+    assert local_summary["sample_count"] == 3
+    assert local_summary["context_length"]["count"] == 3
+    assert local_summary["thinking"]["thinking"] == 1
+    assert local_summary["thinking"]["reasoning_content_count"] == 1
+    assert local_summary["thinking"]["think_tag_count"] == 1
+    assert (local_output / "context_length.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert (local_output / "thinking.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    limited_output = tmp_path / "local_limited"
+    assert evaluate.main([
+        str(input_file), "--local-only", "--tokenizer", str(tokenizer_dir),
+        "--context-length-limit", "1", "--thinking-limit", "2",
+        "--output-dir", str(limited_output),
+    ]) == 0
+    limited_results = [jsonlib.loads(line) for line in
+                       (limited_output / "per_sample.jsonl").read_text().splitlines()]
+    limited_summary = jsonlib.loads((limited_output / "summary.json").read_text())
+    assert len(limited_results) == limited_summary["sample_count"] == 2
+    assert [result["context_tokens"] for result in limited_results] == [expected[0], None]
+    assert limited_summary["context_length"]["skipped"] == 1
+    assert limited_summary["thinking"]["thinking"] == 1
+    assert limited_summary["thinking"]["not_applicable"] == 1
 
 
 def test_glob_inputs_are_combined_with_global_limit(tmp_path):

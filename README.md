@@ -28,6 +28,14 @@ python evaluate.py data.jsonl --context-only --tokenizer /path/to/matching-token
 Add `--limit 10000` to process only the first 10,000 nonblank rows. This mode writes `summary.json`, `per_sample.jsonl`, and `context_length.png`.
 Context-only mode always shows a `tqdm` bar on stderr. With `--limit`, it shows the percentage and ETA; without a limit, it shows the processed count and rate.
 
+To calculate **context length and thinking status together** in one streaming run, use `--local-only`:
+
+```bash
+python evaluate.py '/path/to/dataset/**/*.jsonl' --local-only --tokenizer /path/to/matching-tokenizer --context-workers 4 --output-dir local_results
+```
+
+This uses the same worker processes for token counting and thinking detection, shows a `tqdm` progress bar, and makes no vLLM requests. Without `--limit`, it processes every nonblank row in the matched files. You can set `--limit`, `--context-length-limit`, and `--thinking-limit` separately; the run stops after the last row needed by either metric. The output contains `summary.json`, `per_sample.jsonl`, `context_length.png`, and `thinking.png`.
+
 You can pass one file, multiple files, or a quoted recursive glob:
 
 ```bash
