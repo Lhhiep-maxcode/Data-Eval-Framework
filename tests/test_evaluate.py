@@ -70,7 +70,7 @@ def test_end_to_end_with_limit_and_pngs(tmp_path, monkeypatch):
     assert summary["alignment"]["aligned"] == 2
     assert summary["alignment"]["misaligned"] == 1
     assert all(result["context_tokens"] > 0 for result in results)
-    for name in ("perplexity", "alignment", "diversity", "context_length"):
+    for name in ("perplexity", "alignment", "diversity", "context_length", "thinking"):
         assert (output / f"{name}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
@@ -93,7 +93,8 @@ def test_openai_messages_with_tools(tmp_path, monkeypatch):
     messages = [
         {"role": "system", "content": "Answer questions."},
         {"role": "user", "content": [{"type": "text", "text": "Capital of France?"}]},
-        {"role": "assistant", "content": None, "tool_calls": [
+        {"role": "assistant", "content": None, "reasoning_content": "Need a lookup",
+         "tool_calls": [
             {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
         ]},
         {"role": "tool", "tool_call_id": "call_1", "content": "France: capital Paris"},
@@ -143,10 +144,12 @@ def test_openai_messages_with_tools(tmp_path, monkeypatch):
                            model="ppl-model", judge_base_url=None, judge_model="judge-model",
                            api_key=None, timeout=120, workers=2,
                            perplexity_limit=None, alignment_limit=None,
-                           diversity_limit=None, context_length_limit=None)
+                           diversity_limit=None, context_length_limit=None, context_workers=1,
+                           thinking_limit=None, thinking_workers=2)
     results = evaluate.evaluate(rows, FakeTokenizer(), args)
     assert [result["aligned"] for result in results] == [True, True, None]
     assert all(result["perplexity"] is not None for result in results)
+    assert all(result["thinking"] is True for result in results)
     assert all(result["context_tokenization"] == "serialized_text" for result in results)
 
 
@@ -168,7 +171,8 @@ def test_remote_requests_run_concurrently(tmp_path, monkeypatch):
                            model="ppl-model", judge_base_url=None, judge_model="judge-model",
                            api_key=None, timeout=120, workers=2,
                            perplexity_limit=None, alignment_limit=None,
-                           diversity_limit=None, context_length_limit=None)
+                           diversity_limit=None, context_length_limit=None, context_workers=1,
+                           thinking_limit=None, thinking_workers=2)
     results = evaluate.evaluate(rows, FakeTokenizer(), args)
     assert [result["line_number"] for result in results] == [1, 2]
     assert all(result["perplexity"] is not None for result in results)
@@ -222,6 +226,104 @@ def test_http_error_shows_server_response():
     session = SimpleNamespace(post=lambda *args, **kwargs: ErrorResponse())
     with pytest.raises(requests.HTTPError, match="prompt too long"):
         evaluate.post_json(session, "http://judge/v1", "/chat/completions", {}, None, 120)
+
+
+def test_thinking_markers_and_percentages():
+    results = [
+        evaluate.classify_thinking([{"role": "assistant", "reasoning_content": "  ",
+                                     "content": "Plain answer"}]),
+        evaluate.classify_thinking([{"role": "assistant", "reasoning_content": "A thought",
+                                     "content": "Plain answer"}]),
+        evaluate.classify_thinking([{"role": "assistant", "content": [
+            {"type": "text", "text": "A thought </think> Final answer"}
+        ]}]),
+        evaluate.classify_thinking([{"role": "assistant", "reasoning_content": "A thought",
+                                     "content": "</think> Final answer"}]),
+    ]
+    stats = evaluate.thinking_summary(evaluate.thinking_counts(results))
+    assert [result["thinking"] for result in results] == [False, True, True, True]
+    assert stats["thinking"] == 3
+    assert stats["non_thinking"] == 1
+    assert stats["thinking_percentage"] == 75
+    assert stats["reasoning_content_count"] == 2
+    assert stats["think_tag_count"] == 2
+
+
+def test_thinking_only_streams_with_multiprocessing(tmp_path):
+    input_file = tmp_path / "data.jsonl"
+    records = [
+        {"messages": [{"role": "assistant", "reasoning_content": "reason", "content": "A"}]},
+        {"messages": [{"role": "assistant", "content": "B </think>"}]},
+        {"messages": [{"role": "assistant", "content": "C"}]},
+        {"messages": [{"role": "assistant", "reasoning_content": "why",
+                       "content": "D </think>"}]},
+        {"messages": [{"role": "assistant", "content": "Past the limit"}]},
+    ]
+    input_file.write_text("\n".join(jsonlib.dumps(record) for record in records),
+                          encoding="utf-8")
+    output = tmp_path / "thinking_results"
+    assert evaluate.main([
+        str(input_file), "--thinking-only", "--thinking-workers", "2",
+        "--limit", "4", "--output-dir", str(output),
+    ]) == 0
+    results = [jsonlib.loads(line) for line in (output / "per_sample.jsonl").read_text().splitlines()]
+    summary = jsonlib.loads((output / "summary.json").read_text())
+    assert [result["line_number"] for result in results] == [1, 2, 3, 4]
+    assert summary["sample_count"] == 4
+    assert summary["thinking"]["thinking"] == 3
+    assert summary["thinking"]["non_thinking"] == 1
+    assert summary["thinking"]["thinking_percentage"] == 75
+    assert (output / "thinking.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_context_token_count_uses_worker_processes(tmp_path, capsys):
+    from transformers import BertTokenizerFast
+
+    vocabulary = tmp_path / "vocab.txt"
+    vocabulary.write_text("\n".join([
+        "[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "hello", "world", "again"
+    ]), encoding="utf-8")
+    tokenizer = BertTokenizerFast(vocab_file=str(vocabulary))
+    tokenizer_dir = tmp_path / "tokenizer"
+    tokenizer.save_pretrained(str(tokenizer_dir))
+    records = [
+        {"text": "hello world"},
+        {"messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "world"},
+        ], "tools": [{"type": "function", "function": {"name": "again"}}]},
+        {"text": "world again"},
+    ]
+    input_file = tmp_path / "data.jsonl"
+    input_file.write_text("\n".join(jsonlib.dumps(record) for record in records),
+                          encoding="utf-8")
+    rows = evaluate.read_jsonl(input_file, None)
+    expected = [evaluate.count_context_tokens(tokenizer, row)[0] for row in rows]
+    output = tmp_path / "out"
+    assert evaluate.main([
+        str(input_file), "--output-dir", str(output),
+        "--base-url", "http://unused/v1", "--model", "unused",
+        "--judge-model", "unused", "--tokenizer", str(tokenizer_dir),
+        "--context-workers", "2", "--perplexity-limit", "0",
+        "--alignment-limit", "0", "--diversity-limit", "0", "--thinking-limit", "0",
+    ]) == 0
+    results = [jsonlib.loads(line) for line in (output / "per_sample.jsonl").read_text().splitlines()]
+    assert [result["context_tokens"] for result in results] == expected
+    assert all(result["context_tokenization"] == "serialized_text" for result in results)
+
+    context_output = tmp_path / "context_only"
+    assert evaluate.main([
+        str(input_file), "--context-only", "--tokenizer", str(tokenizer_dir),
+        "--context-workers", "2", "--limit", "2", "--output-dir", str(context_output),
+    ]) == 0
+    context_results = [jsonlib.loads(line) for line in
+                       (context_output / "per_sample.jsonl").read_text().splitlines()]
+    context_summary = jsonlib.loads((context_output / "summary.json").read_text())
+    assert [result["context_tokens"] for result in context_results] == expected[:2]
+    assert context_summary["sample_count"] == 2
+    assert context_summary["context_length"]["count"] == 2
+    assert (context_output / "context_length.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert "Counting tokens" in capsys.readouterr().err
 
 
 def test_invalid_json_reports_source_line(tmp_path):

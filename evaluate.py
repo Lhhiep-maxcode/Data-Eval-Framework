@@ -10,6 +10,7 @@ import sys
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from multiprocessing import Pool
 from pathlib import Path
 
 import matplotlib
@@ -40,6 +41,57 @@ def content_text(content):
                 parts.append(compact_json(part))
         return "\n".join(parts)
     return "" if content is None else compact_json(content)
+
+
+def has_text(value):
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, dict):
+        return any(has_text(item) for item in value.values())
+    if isinstance(value, list):
+        return any(has_text(item) for item in value)
+    return bool(value)
+
+
+def contains_think_tag(value):
+    if isinstance(value, str):
+        return "</think>" in value
+    if isinstance(value, dict):
+        return any(contains_think_tag(item) for item in value.values())
+    if isinstance(value, list):
+        return any(contains_think_tag(item) for item in value)
+    return False
+
+
+def classify_thinking(messages):
+    if messages is None:
+        return {"thinking": None, "thinking_status": "not_applicable",
+                "reasoning_content_present": False, "think_tag_present": False}
+    reasoning = any(has_text(message.get("reasoning_content")) for message in messages)
+    tag = any(contains_think_tag(message.get("content")) for message in messages)
+    return {"thinking": reasoning or tag, "thinking_status": "evaluated",
+            "reasoning_content_present": reasoning, "think_tag_present": tag}
+
+
+def classify_thinking_chunk(items):
+    return [(line_number, classify_thinking(messages)) for line_number, messages in items]
+
+
+def batches(items, size=256):
+    batch = []
+    for item in items:
+        batch.append(item)
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def classify_in_processes(items, workers):
+    with Pool(processes=workers) as pool:
+        for chunk in pool.imap(classify_thinking_chunk, batches(items), chunksize=1):
+            yield from chunk
 
 
 def parse_row(row, line_number):
@@ -130,6 +182,88 @@ def read_jsonl(path, limit):
     return rows
 
 
+def iter_jsonl_line_chunks(path, limit, chunk_size=256):
+    if limit == 0:
+        return
+    count = 0
+    chunk = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            chunk.append((line_number, line))
+            count += 1
+            if len(chunk) == chunk_size:
+                yield chunk
+                chunk = []
+            if limit is not None and count >= limit:
+                break
+    if chunk:
+        yield chunk
+
+
+def classify_jsonl_chunk(chunk):
+    results = []
+    for line_number, line in chunk:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON on line {line_number}: {exc}") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"Line {line_number} must be a JSON object")
+        messages = row.get("messages")
+        if "messages" in row and (
+            not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages)
+        ):
+            raise ValueError(f"Line {line_number} needs a list of OpenAI messages")
+        results.append((line_number, classify_thinking(messages)))
+    return results
+
+
+def mark_thinking(rows, limit, workers):
+    selected_count = min(len(rows), limit) if limit is not None else len(rows)
+    for row in rows:
+        row.update({"thinking": None, "thinking_status": "skipped",
+                    "reasoning_content_present": False, "think_tag_present": False})
+    print(f"Checking thinking markers in {selected_count} samples...", flush=True)
+    items = ((row["line_number"], row["messages"]) for row in rows[:selected_count])
+    if selected_count >= 1000 and workers > 1:
+        classified = classify_in_processes(items, workers)
+    else:
+        classified = (item for chunk in batches(items) for item in classify_thinking_chunk(chunk))
+    for index, (_, flags) in enumerate(classified):
+        rows[index].update(flags)
+
+
+def add_thinking_count(counts, item):
+    status = item["thinking_status"]
+    if status == "evaluated":
+        counts["thinking" if item["thinking"] else "non_thinking"] += 1
+        counts["reasoning_content"] += bool(item["reasoning_content_present"])
+        counts["think_tag"] += bool(item["think_tag_present"])
+    else:
+        counts[status] += 1
+
+
+def thinking_counts(items):
+    counts = {"thinking": 0, "non_thinking": 0, "not_applicable": 0,
+              "skipped": 0, "reasoning_content": 0, "think_tag": 0}
+    for item in items:
+        add_thinking_count(counts, item)
+    return counts
+
+
+def thinking_summary(counts):
+    evaluated = counts["thinking"] + counts["non_thinking"]
+    return {"evaluated": evaluated, "thinking": counts["thinking"],
+            "non_thinking": counts["non_thinking"],
+            "thinking_percentage": 100 * counts["thinking"] / evaluated if evaluated else None,
+            "non_thinking_percentage": 100 * counts["non_thinking"] / evaluated if evaluated else None,
+            "reasoning_content_count": counts["reasoning_content"],
+            "think_tag_count": counts["think_tag"],
+            "not_applicable": counts["not_applicable"], "skipped": counts["skipped"]}
+
+
 def normalize(text):
     text = unicodedata.normalize("NFKC", text).casefold()
     return " ".join(re.findall(r"\w+", text, flags=re.UNICODE))
@@ -202,6 +336,91 @@ def count_context_tokens(tokenizer, row):
             # Some tokenizers have no chat template or cannot render tool calls.
             pass
     return len(tokenizer.encode(row["text"], add_special_tokens=True)), "serialized_text"
+
+
+_CONTEXT_TOKENIZER = None
+
+
+def init_context_tokenizer(tokenizer_name):
+    global _CONTEXT_TOKENIZER
+    _CONTEXT_TOKENIZER = AutoTokenizer.from_pretrained(tokenizer_name)
+
+
+def count_context_chunk(chunk):
+    results = []
+    for index, row_format, text in chunk:
+        if row_format == "messages":
+            sample = json.loads(text)
+            row = {"messages": sample["messages"], "tools": sample.get("tools"), "text": text}
+        else:
+            row = {"messages": None, "tools": None, "text": text}
+        results.append((index, *count_context_tokens(_CONTEXT_TOKENIZER, row)))
+    return results
+
+
+def context_row_from_record(record, line_number):
+    if "messages" in record:
+        messages = record["messages"]
+        tools = record.get("tools", [])
+        if tools is None:
+            tools = []
+        if not isinstance(messages, list) or not all(
+            isinstance(message, dict) and isinstance(message.get("role"), str)
+            for message in messages
+        ):
+            raise ValueError(f"Line {line_number} needs a list of OpenAI messages")
+        if not isinstance(tools, list):
+            raise ValueError(f"Line {line_number} has a 'tools' field that is not a list")
+        context = {"messages": messages}
+        if "tools" in record:
+            context["tools"] = tools
+        return {"messages": messages, "tools": tools, "text": compact_json(context)}
+    if isinstance(record.get("question"), str) and isinstance(record.get("answer"), str):
+        return {"messages": None, "tools": None,
+                "text": record["question"] + "\n" + record["answer"]}
+    if isinstance(record.get("text"), str):
+        return {"messages": None, "tools": None, "text": record["text"]}
+    raise ValueError(f"Line {line_number} needs messages, question and answer, or text")
+
+
+def count_jsonl_context_chunk(chunk):
+    results = []
+    for line_number, line in chunk:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON on line {line_number}: {exc}") from exc
+        if not isinstance(record, dict):
+            raise ValueError(f"Line {line_number} must be a JSON object")
+        row = context_row_from_record(record, line_number)
+        results.append((line_number, *count_context_tokens(_CONTEXT_TOKENIZER, row)))
+    return results
+
+
+def count_context_rows(rows, tokenizer, tokenizer_name, workers, selected_count):
+    token_counts = [(None, None)] * len(rows)
+    if selected_count == 0:
+        return token_counts
+    with tqdm(total=selected_count, desc="Counting tokens", unit="sample",
+              mininterval=1.0, dynamic_ncols=True) as progress:
+        if workers == 1:
+            if tokenizer is None:
+                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+            for index in range(selected_count):
+                token_counts[index] = count_context_tokens(tokenizer, rows[index])
+                progress.update(1)
+        else:
+            items = (
+                (index, rows[index]["format"], rows[index]["text"])
+                for index in range(selected_count)
+            )
+            with Pool(processes=workers, initializer=init_context_tokenizer,
+                      initargs=(tokenizer_name,)) as pool:
+                for chunk in pool.imap(count_context_chunk, batches(items, size=16), chunksize=1):
+                    for index, count, method in chunk:
+                        token_counts[index] = (count, method)
+                    progress.update(len(chunk))
+    return token_counts
 
 
 def judge_alignment(session, base_url, model, question, answer, api_key, timeout,
@@ -283,23 +502,40 @@ def summarize(results):
                       "duplicate_rate": (exact + near) / diversity_count if diversity_count else None,
                       "skipped": len(results) - diversity_count},
         "context_length": context_summary,
+        "thinking": thinking_summary(thinking_counts(results)),
         "perplexity_errors": sum(any(e.startswith("perplexity:") for e in r["errors"]) for r in results),
     }
 
 
-def save_plots(results, output_dir):
-    def histogram(values, title, xlabel, filename):
-        fig, ax = plt.subplots(figsize=(7, 4))
-        if values:
-            ax.hist(values, bins=min(30, max(1, math.ceil(math.sqrt(len(values))))),
-                    color="#4C78A8", edgecolor="white")
-        else:
-            ax.text(0.5, 0.5, "No values", ha="center", va="center", transform=ax.transAxes)
-        ax.set(title=title, xlabel=xlabel, ylabel="Samples")
-        fig.tight_layout()
-        fig.savefig(output_dir / filename, dpi=150)
-        plt.close(fig)
+def save_histogram(values, title, xlabel, filename, output_dir):
+    fig, ax = plt.subplots(figsize=(7, 4))
+    if values:
+        ax.hist(values, bins=min(30, max(1, math.ceil(math.sqrt(len(values))))),
+                color="#4C78A8", edgecolor="white")
+    else:
+        ax.text(0.5, 0.5, "No values", ha="center", va="center", transform=ax.transAxes)
+    ax.set(title=title, xlabel=xlabel, ylabel="Samples")
+    fig.tight_layout()
+    fig.savefig(output_dir / filename, dpi=150)
+    plt.close(fig)
 
+
+def save_thinking_plot(stats, output_dir):
+    fig, ax = plt.subplots(figsize=(7, 4))
+    values = [stats["thinking_percentage"] or 0, stats["non_thinking_percentage"] or 0]
+    bars = ax.bar(["Thinking", "Non-thinking"], values, color=["#4C78A8", "#F58518"])
+    ax.bar_label(bars, labels=[
+        f"{values[0]:.1f}% ({stats['thinking']})",
+        f"{values[1]:.1f}% ({stats['non_thinking']})",
+    ], padding=3)
+    ax.set(title="Thinking versus non-thinking samples", ylabel="Percentage",
+           ylim=(0, 110))
+    fig.tight_layout()
+    fig.savefig(output_dir / "thinking.png", dpi=150)
+    plt.close(fig)
+
+
+def save_plots(results, output_dir, thinking_stats):
     def bars(labels, values, title, filename):
         fig, ax = plt.subplots(figsize=(7, 4))
         bars = ax.bar(labels, values, color="#4C78A8")
@@ -309,8 +545,8 @@ def save_plots(results, output_dir):
         fig.savefig(output_dir / filename, dpi=150)
         plt.close(fig)
 
-    histogram([r["perplexity"] for r in results if r["perplexity"] is not None],
-              "Assistant/text perplexity", "Perplexity", "perplexity.png")
+    save_histogram([r["perplexity"] for r in results if r["perplexity"] is not None],
+                   "Assistant/text perplexity", "Perplexity", "perplexity.png", output_dir)
     bars(["Aligned", "Misaligned", "Error", "N/A", "Skipped"], [
         sum(r["aligned"] is True for r in results),
         sum(r["aligned"] is False for r in results),
@@ -322,8 +558,9 @@ def save_plots(results, output_dir):
         sum(r["duplicate_type"] == status for r in results)
         for status in ("unique", "exact", "near")
     ], "Diversity", "diversity.png")
-    histogram([r["context_tokens"] for r in results if r["context_tokens"] is not None], "Context length",
-              "Tokens", "context_length.png")
+    save_histogram([r["context_tokens"] for r in results if r["context_tokens"] is not None],
+                   "Context length", "Tokens", "context_length.png", output_dir)
+    save_thinking_plot(thinking_stats, output_dir)
 
 
 def evaluate_sample(row, context_tokens, tokenization, run_perplexity, run_alignment, args):
@@ -339,6 +576,10 @@ def evaluate_sample(row, context_tokens, tokenization, run_perplexity, run_align
             "not_applicable" if row["question"] is None else
             "error" if run_alignment else "skipped"
         ),
+        "thinking": row["thinking"],
+        "thinking_status": row["thinking_status"],
+        "reasoning_content_present": row["reasoning_content_present"],
+        "think_tag_present": row["think_tag_present"],
         "duplicate_type": row["duplicate_type"],
         "duplicate_of": row["duplicate_of"], "errors": [],
     }
@@ -369,6 +610,7 @@ def evaluate_sample(row, context_tokens, tokenization, run_perplexity, run_align
 
 
 def evaluate(rows, tokenizer, args):
+    mark_thinking(rows, args.thinking_limit, args.thinking_workers)
     diversity_count = min(len(rows), args.diversity_limit) if args.diversity_limit is not None else len(rows)
     for row in rows:
         row["duplicate_type"] = "skipped"
@@ -379,13 +621,13 @@ def evaluate(rows, tokenizer, args):
     print(f"Duplicate check finished in {time.perf_counter() - duplicate_start:.1f}s", flush=True)
     evaluation_start = time.perf_counter()
     interactive = sys.stderr.isatty()
-    # Keep tokenizer work on the main thread; only the HTTP calls run concurrently.
     context_count = min(len(rows), args.context_length_limit) if args.context_length_limit is not None else len(rows)
-    print(f"Counting context length for {context_count} samples...", flush=True)
-    token_counts = [
-        count_context_tokens(tokenizer, row) if index < context_count else (None, None)
-        for index, row in enumerate(rows)
-    ]
+    print(f"Counting context length for {context_count} samples with "
+          f"{args.context_workers} process(es)...", flush=True)
+    token_counts = count_context_rows(
+        rows, tokenizer, getattr(args, "tokenizer", None) or args.model,
+        args.context_workers, context_count
+    )
     results = [None] * len(rows)
     alignment_selected = 0
     selections = []
@@ -421,6 +663,78 @@ def evaluate(rows, tokenizer, args):
     return results
 
 
+def evaluate_thinking_only(args):
+    limit = args.limit
+    if args.thinking_limit is not None:
+        limit = min(limit, args.thinking_limit) if limit is not None else args.thinking_limit
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    counts = thinking_counts([])
+    sample_count = 0
+    interactive = sys.stderr.isatty()
+    with (args.output_dir / "per_sample.jsonl").open("w", encoding="utf-8") as handle, tqdm(
+        total=limit, desc="Checking thinking", unit="sample", disable=not interactive
+    ) as progress:
+        with Pool(processes=args.thinking_workers) as pool:
+            for chunk in pool.imap(
+                classify_jsonl_chunk, iter_jsonl_line_chunks(args.input, limit), chunksize=1
+            ):
+                for line_number, flags in chunk:
+                    result = {"line_number": line_number, **flags}
+                    handle.write(json.dumps(result, ensure_ascii=False) + "\n")
+                    add_thinking_count(counts, result)
+                    sample_count += 1
+                    progress.update(1)
+                    if not interactive and sample_count % 10000 == 0:
+                        print(f"Checked {sample_count} samples", flush=True)
+    summary = {"sample_count": sample_count, "thinking": thinking_summary(counts)}
+    (args.output_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    save_thinking_plot(summary["thinking"], args.output_dir)
+    print(json.dumps(summary, indent=2))
+    print(f"Saved thinking results to {args.output_dir.resolve()}")
+    return 0
+
+
+def evaluate_context_only(args):
+    limit = args.limit
+    if args.context_length_limit is not None:
+        limit = min(limit, args.context_length_limit) if limit is not None else args.context_length_limit
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    lengths = []
+    print(f"Counting context length with {args.context_workers} process(es)...", flush=True)
+    with (args.output_dir / "per_sample.jsonl").open("w", encoding="utf-8") as handle, tqdm(
+        total=limit, desc="Counting tokens", unit="sample",
+        mininterval=1.0, dynamic_ncols=True
+    ) as progress:
+        def write_results(chunks):
+            for chunk in chunks:
+                for line_number, token_count, method in chunk:
+                    handle.write(json.dumps({
+                        "line_number": line_number, "context_tokens": token_count,
+                        "context_tokenization": method,
+                    }) + "\n")
+                    lengths.append(token_count)
+                    progress.update(1)
+
+        chunks = iter_jsonl_line_chunks(args.input, limit, chunk_size=32)
+        if args.context_workers == 1:
+            init_context_tokenizer(args.tokenizer or args.model)
+            write_results(map(count_jsonl_context_chunk, chunks))
+        else:
+            with Pool(processes=args.context_workers, initializer=init_context_tokenizer,
+                      initargs=(args.tokenizer or args.model,)) as pool:
+                write_results(pool.imap(count_jsonl_context_chunk, chunks, chunksize=1))
+    summary = {"sample_count": len(lengths), "context_length": describe(lengths)}
+    (args.output_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    save_histogram(lengths, "Context length", "Tokens", "context_length.png", args.output_dir)
+    print(json.dumps(summary, indent=2))
+    print(f"Saved context-length results to {args.output_dir.resolve()}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="Input JSONL file")
@@ -434,9 +748,20 @@ def main(argv=None):
                         help="Check duplicates among at most this many loaded rows")
     parser.add_argument("--context-length-limit", type=int,
                         help="Count tokens for at most this many loaded rows")
-    parser.add_argument("--base-url", required=True, help="vLLM OpenAI API base URL, e.g. http://localhost:8000/v1")
-    parser.add_argument("--model", required=True, help="Model name served by vLLM for perplexity")
-    parser.add_argument("--judge-model", required=True, help="Model name served by vLLM for alignment")
+    parser.add_argument("--context-workers", type=int, default=1,
+                        help="Processes for context token counting (default: 1)")
+    parser.add_argument("--thinking-limit", type=int,
+                        help="Check thinking status for at most this many loaded rows")
+    local_modes = parser.add_mutually_exclusive_group()
+    local_modes.add_argument("--thinking-only", action="store_true",
+                             help="Stream thinking evaluation without vLLM or a tokenizer")
+    local_modes.add_argument("--context-only", action="store_true",
+                             help="Stream context-length evaluation without vLLM")
+    parser.add_argument("--thinking-workers", type=int, default=4,
+                        help="Processes for large thinking evaluations (default: 4)")
+    parser.add_argument("--base-url", help="vLLM OpenAI API base URL, e.g. http://localhost:8000/v1")
+    parser.add_argument("--model", help="Model name served by vLLM for perplexity")
+    parser.add_argument("--judge-model", help="Model name served by vLLM for alignment")
     parser.add_argument("--judge-base-url", help="Optional separate vLLM OpenAI API base URL for the judge")
     parser.add_argument("--tokenizer", help="Hugging Face tokenizer name or local path; defaults to --model")
     parser.add_argument("--api-key", default=os.environ.get("VLLM_API_KEY"))
@@ -448,7 +773,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")
-    for name in ("perplexity_limit", "alignment_limit", "diversity_limit", "context_length_limit"):
+    for name in ("perplexity_limit", "alignment_limit", "diversity_limit",
+                 "context_length_limit", "thinking_limit"):
         value = getattr(args, name)
         if value is not None and value < 0:
             parser.error(f"--{name.replace('_', '-')} must be at least 0")
@@ -458,11 +784,27 @@ def main(argv=None):
         parser.error("--timeout must be positive")
     if args.workers < 1:
         parser.error("--workers must be at least 1")
+    if args.thinking_workers < 1:
+        parser.error("--thinking-workers must be at least 1")
+    if args.context_workers < 1:
+        parser.error("--context-workers must be at least 1")
+    if args.thinking_only:
+        return evaluate_thinking_only(args)
+    if args.context_only:
+        if not (args.tokenizer or args.model):
+            parser.error("--tokenizer or --model is required with --context-only")
+        return evaluate_context_only(args)
+    for name in ("base_url", "model", "judge_model"):
+        if not getattr(args, name):
+            parser.error(f"--{name.replace('_', '-')} is required for full evaluation")
     rows = read_jsonl(args.input, args.limit)
     if not rows:
         parser.error("input contains no samples")
-    print(f"Loaded {len(rows)} samples. Loading tokenizer...", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer or args.model)
+    print(f"Loaded {len(rows)} samples.", flush=True)
+    tokenizer = None
+    if args.context_workers == 1 and args.context_length_limit != 0:
+        print("Loading tokenizer...", flush=True)
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer or args.model)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     results = evaluate(rows, tokenizer, args)
     summary = summarize(results)
@@ -473,7 +815,7 @@ def main(argv=None):
     (args.output_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8"
     )
-    save_plots(results, args.output_dir)
+    save_plots(results, args.output_dir, summary["thinking"])
     print(json.dumps(summary, indent=2))
     print(f"Saved results and PNGs to {args.output_dir.resolve()}")
     return 1 if summary["perplexity_errors"] or summary["alignment"]["errors"] else 0
