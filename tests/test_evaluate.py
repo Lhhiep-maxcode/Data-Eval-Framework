@@ -326,6 +326,40 @@ def test_context_token_count_uses_worker_processes(tmp_path, capsys):
     assert "Counting tokens" in capsys.readouterr().err
 
 
+def test_glob_inputs_are_combined_with_global_limit(tmp_path):
+    data_dir = tmp_path / "data"
+    nested_dir = data_dir / "nested"
+    nested_dir.mkdir(parents=True)
+    first = data_dir / "a.jsonl"
+    second = nested_dir / "b.jsonl"
+    first.write_text("\n".join([
+        jsonlib.dumps({"messages": [{"role": "assistant", "content": "one"}]}),
+        jsonlib.dumps({"messages": [{"role": "assistant", "content": "two </think>"}]}),
+    ]), encoding="utf-8")
+    second.write_text("\n".join([
+        jsonlib.dumps({"messages": [{"role": "assistant", "reasoning_content": "why",
+                                     "content": "three"}]}),
+        jsonlib.dumps({"messages": [{"role": "assistant", "content": "one"}]}),
+    ]), encoding="utf-8")
+    pattern = str(data_dir / "**" / "*.jsonl")
+    output = tmp_path / "out"
+    assert evaluate.main([
+        pattern, "--thinking-only", "--thinking-workers", "2",
+        "--limit", "3", "--output-dir", str(output),
+    ]) == 0
+    results = [jsonlib.loads(line) for line in (output / "per_sample.jsonl").read_text().splitlines()]
+    summary = jsonlib.loads((output / "summary.json").read_text())
+    assert summary["file_count"] == 2
+    assert summary["sample_count"] == 3
+    assert [result["source_file"] for result in results] == [str(first), str(first), str(second)]
+    assert [result["line_number"] for result in results] == [1, 2, 1]
+    assert [result["thinking"] for result in results] == [False, True, True]
+    rows = evaluate.read_jsonl([first, second], None)
+    evaluate.mark_duplicates(rows, 1)
+    assert rows[3]["duplicate_of"] == 1
+    assert rows[3]["duplicate_source_file"] == str(first)
+
+
 def test_invalid_json_reports_source_line(tmp_path):
     input_file = tmp_path / "bad.jsonl"
     input_file.write_text("\n{bad json}\n", encoding="utf-8")

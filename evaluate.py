@@ -1,6 +1,7 @@
 """Evaluate a JSONL dataset using a vLLM server and a local tokenizer."""
 
 import argparse
+import glob
 import json
 import math
 import os
@@ -164,59 +165,89 @@ def parse_row(row, line_number):
     )
 
 
-def read_jsonl(path, limit):
+def resolve_inputs(patterns):
+    files = set()
+    for pattern in patterns:
+        literal = Path(pattern)
+        matches = [literal] if literal.is_file() else glob.glob(str(pattern), recursive=True)
+        matched_files = [
+            Path(match).resolve() for match in matches
+            if Path(match).is_file() and Path(match).suffix.lower() == ".jsonl"
+        ]
+        if not matched_files:
+            raise ValueError(f"No JSONL files matched: {pattern}")
+        files.update(matched_files)
+    return sorted(files, key=str)
+
+
+def input_paths(path_or_paths):
+    return [path_or_paths] if isinstance(path_or_paths, (str, Path)) else path_or_paths
+
+
+def read_jsonl(path_or_paths, limit):
     rows = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid JSON on line {line_number}: {exc}") from exc
-            if not isinstance(row, dict):
-                raise ValueError(f"Line {line_number} must be a JSON object")
-            rows.append(parse_row(row, line_number))
-            if limit is not None and len(rows) >= limit:
-                break
+    for path in input_paths(path_or_paths):
+        path = Path(path)
+        with path.open("r", encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid JSON in {path} line {line_number}: {exc}") from exc
+                if not isinstance(row, dict):
+                    raise ValueError(f"{path} line {line_number} must be a JSON object")
+                try:
+                    parsed = parse_row(row, line_number)
+                except ValueError as exc:
+                    raise ValueError(f"{path}: {exc}") from exc
+                parsed["source_file"] = str(path)
+                rows.append(parsed)
+                if limit is not None and len(rows) >= limit:
+                    return rows
     return rows
 
 
-def iter_jsonl_line_chunks(path, limit, chunk_size=256):
+def iter_jsonl_line_chunks(path_or_paths, limit, chunk_size=256):
     if limit == 0:
         return
     count = 0
     chunk = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
-            chunk.append((line_number, line))
-            count += 1
-            if len(chunk) == chunk_size:
-                yield chunk
-                chunk = []
-            if limit is not None and count >= limit:
-                break
+    for path in input_paths(path_or_paths):
+        path = Path(path)
+        with path.open("r", encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                chunk.append((str(path), line_number, line))
+                count += 1
+                if len(chunk) == chunk_size:
+                    yield chunk
+                    chunk = []
+                if limit is not None and count >= limit:
+                    if chunk:
+                        yield chunk
+                    return
     if chunk:
         yield chunk
 
 
 def classify_jsonl_chunk(chunk):
     results = []
-    for line_number, line in chunk:
+    for source_file, line_number, line in chunk:
         try:
             row = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid JSON on line {line_number}: {exc}") from exc
+            raise ValueError(f"Invalid JSON in {source_file} line {line_number}: {exc}") from exc
         if not isinstance(row, dict):
-            raise ValueError(f"Line {line_number} must be a JSON object")
+            raise ValueError(f"{source_file} line {line_number} must be a JSON object")
         messages = row.get("messages")
         if "messages" in row and (
             not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages)
         ):
-            raise ValueError(f"Line {line_number} needs a list of OpenAI messages")
-        results.append((line_number, classify_thinking(messages)))
+            raise ValueError(f"{source_file} line {line_number} needs a list of OpenAI messages")
+        results.append((source_file, line_number, classify_thinking(messages)))
     return results
 
 
@@ -273,14 +304,16 @@ def mark_duplicates(rows, threshold):
     """Find exact matches and fuzzy matches against earlier unique rows."""
     representatives = []
     representative_lines = []
+    representative_files = []
     exact = {}
     for row in rows:
         normalized = normalize(row["duplicate_text"])
         row["duplicate_type"] = "unique"
         row["duplicate_of"] = None
+        row["duplicate_source_file"] = None
         if normalized in exact:
             row["duplicate_type"] = "exact"
-            row["duplicate_of"] = exact[normalized]
+            row["duplicate_of"], row["duplicate_source_file"] = exact[normalized]
             continue
         if threshold < 1 and representatives:
             match = process.extractOne(
@@ -290,10 +323,12 @@ def mark_duplicates(rows, threshold):
             if match is not None:
                 row["duplicate_type"] = "near"
                 row["duplicate_of"] = representative_lines[match[2]]
-        exact[normalized] = row["line_number"]
+                row["duplicate_source_file"] = representative_files[match[2]]
+        exact[normalized] = (row["line_number"], row["source_file"])
         if row["duplicate_type"] == "unique":
             representatives.append(normalized)
             representative_lines.append(row["line_number"])
+            representative_files.append(row["source_file"])
 
 
 def post_json(session, base_url, path, payload, api_key, timeout):
@@ -385,15 +420,18 @@ def context_row_from_record(record, line_number):
 
 def count_jsonl_context_chunk(chunk):
     results = []
-    for line_number, line in chunk:
+    for source_file, line_number, line in chunk:
         try:
             record = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid JSON on line {line_number}: {exc}") from exc
+            raise ValueError(f"Invalid JSON in {source_file} line {line_number}: {exc}") from exc
         if not isinstance(record, dict):
-            raise ValueError(f"Line {line_number} must be a JSON object")
-        row = context_row_from_record(record, line_number)
-        results.append((line_number, *count_context_tokens(_CONTEXT_TOKENIZER, row)))
+            raise ValueError(f"{source_file} line {line_number} must be a JSON object")
+        try:
+            row = context_row_from_record(record, line_number)
+        except ValueError as exc:
+            raise ValueError(f"{source_file}: {exc}") from exc
+        results.append((source_file, line_number, *count_context_tokens(_CONTEXT_TOKENIZER, row)))
     return results
 
 
@@ -565,6 +603,7 @@ def save_plots(results, output_dir, thinking_stats):
 
 def evaluate_sample(row, context_tokens, tokenization, run_perplexity, run_alignment, args):
     result = {
+        "source_file": row["source_file"],
         "line_number": row["line_number"],
         "format": row["format"],
         "context_tokens": context_tokens,
@@ -582,6 +621,7 @@ def evaluate_sample(row, context_tokens, tokenization, run_perplexity, run_align
         "think_tag_present": row["think_tag_present"],
         "duplicate_type": row["duplicate_type"],
         "duplicate_of": row["duplicate_of"], "errors": [],
+        "duplicate_source_file": row["duplicate_source_file"],
     }
     if not run_perplexity and not run_alignment:
         return result
@@ -615,6 +655,7 @@ def evaluate(rows, tokenizer, args):
     for row in rows:
         row["duplicate_type"] = "skipped"
         row["duplicate_of"] = None
+        row["duplicate_source_file"] = None
     print(f"Checking duplicates across {diversity_count} samples...", flush=True)
     duplicate_start = time.perf_counter()
     mark_duplicates(rows[:diversity_count], args.near_duplicate_threshold)
@@ -678,15 +719,16 @@ def evaluate_thinking_only(args):
             for chunk in pool.imap(
                 classify_jsonl_chunk, iter_jsonl_line_chunks(args.input, limit), chunksize=1
             ):
-                for line_number, flags in chunk:
-                    result = {"line_number": line_number, **flags}
+                for source_file, line_number, flags in chunk:
+                    result = {"source_file": source_file, "line_number": line_number, **flags}
                     handle.write(json.dumps(result, ensure_ascii=False) + "\n")
                     add_thinking_count(counts, result)
                     sample_count += 1
                     progress.update(1)
                     if not interactive and sample_count % 10000 == 0:
                         print(f"Checked {sample_count} samples", flush=True)
-    summary = {"sample_count": sample_count, "thinking": thinking_summary(counts)}
+    summary = {"sample_count": sample_count, "file_count": len(args.input),
+               "thinking": thinking_summary(counts)}
     (args.output_dir / "summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
@@ -709,9 +751,10 @@ def evaluate_context_only(args):
     ) as progress:
         def write_results(chunks):
             for chunk in chunks:
-                for line_number, token_count, method in chunk:
+                for source_file, line_number, token_count, method in chunk:
                     handle.write(json.dumps({
-                        "line_number": line_number, "context_tokens": token_count,
+                        "source_file": source_file, "line_number": line_number,
+                        "context_tokens": token_count,
                         "context_tokenization": method,
                     }) + "\n")
                     lengths.append(token_count)
@@ -725,7 +768,8 @@ def evaluate_context_only(args):
             with Pool(processes=args.context_workers, initializer=init_context_tokenizer,
                       initargs=(args.tokenizer or args.model,)) as pool:
                 write_results(pool.imap(count_jsonl_context_chunk, chunks, chunksize=1))
-    summary = {"sample_count": len(lengths), "context_length": describe(lengths)}
+    summary = {"sample_count": len(lengths), "file_count": len(args.input),
+               "context_length": describe(lengths)}
     (args.output_dir / "summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
@@ -737,7 +781,7 @@ def evaluate_context_only(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="Input JSONL file")
+    parser.add_argument("input", nargs="+", help="JSONL files or quoted glob patterns")
     parser.add_argument("--output-dir", type=Path, default=Path("evaluation_output"))
     parser.add_argument("--limit", type=int, help="Evaluate at most this many nonblank rows")
     parser.add_argument("--perplexity-limit", type=int,
@@ -788,6 +832,11 @@ def main(argv=None):
         parser.error("--thinking-workers must be at least 1")
     if args.context_workers < 1:
         parser.error("--context-workers must be at least 1")
+    try:
+        args.input = resolve_inputs(args.input)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f"Matched {len(args.input)} JSONL file(s).", flush=True)
     if args.thinking_only:
         return evaluate_thinking_only(args)
     if args.context_only:
@@ -808,6 +857,7 @@ def main(argv=None):
     args.output_dir.mkdir(parents=True, exist_ok=True)
     results = evaluate(rows, tokenizer, args)
     summary = summarize(results)
+    summary["file_count"] = len(args.input)
     print("Writing results and charts...", flush=True)
     with (args.output_dir / "per_sample.jsonl").open("w", encoding="utf-8") as handle:
         for result in results:

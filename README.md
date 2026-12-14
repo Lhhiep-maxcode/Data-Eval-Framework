@@ -28,6 +28,14 @@ python evaluate.py data.jsonl --context-only --tokenizer /path/to/matching-token
 Add `--limit 10000` to process only the first 10,000 nonblank rows. This mode writes `summary.json`, `per_sample.jsonl`, and `context_length.png`.
 Context-only mode always shows a `tqdm` bar on stderr. With `--limit`, it shows the percentage and ETA; without a limit, it shows the processed count and rate.
 
+You can pass one file, multiple files, or a quoted recursive glob:
+
+```bash
+python evaluate.py '/path/to/dataset/**/*.jsonl' --context-only --tokenizer /path/to/matching-tokenizer --context-workers 4 --output-dir context_results
+```
+
+Matched files are deduplicated and processed in sorted path order. `--limit` applies across all matched files, and each `per_sample.jsonl` row records `source_file` and the line number within that file. Full evaluations also report `duplicate_source_file` when a duplicate points to another file.
+
 The older `{"question":"...","answer":"..."}` and `{"text":"..."}` rows are also accepted. For question-answer rows, perplexity is computed on the answer alone and context length on `question + "\n" + answer`. Text rows use `text` for both and have alignment N/A. Perplexity is `exp(-mean(prompt token logprob))`; the first token's missing logprob is omitted. It measures likelihood under the chosen model, not answer correctness.
 
 ## Run
