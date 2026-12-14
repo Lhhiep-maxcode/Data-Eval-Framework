@@ -1,74 +1,188 @@
 # Data evaluation CLI
 
-Evaluate a JSONL file for perplexity, question-answer alignment, duplicate/near-duplicate content, token length, and thinking versus non-thinking samples. Perplexity and alignment use vLLM's OpenAI-compatible API. Duplicate detection uses normalized text and local RapidFuzz comparisons; token length uses a Hugging Face tokenizer. Thinking detection uses only local code.
+`evaluate.py` evaluates JSONL datasets with five metrics:
 
-## Input
+| Metric | What it measures | How it runs |
+| --- | --- | --- |
+| Perplexity | Likelihood of the final assistant output under a model; lower means the model finds it more likely | vLLM `/v1/completions` |
+| Question-answer alignment | Whether the final answer addresses the latest user question; it does **not** check factual correctness | vLLM judge `/v1/chat/completions` |
+| Diversity | Exact and near-duplicate samples | Local text normalization and RapidFuzz; no LLM |
+| Context length | Number of tokens in the conversation, including `tools` definitions | Local Hugging Face tokenizer |
+| Thinking | Percentage of samples with reasoning markers | Local rules; no LLM |
 
-Each nonblank line is one sample. The preferred format is an OpenAI conversation with `messages` and, optionally, `tools`:
+## Install
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+All commands below are single-line examples that work in Bash and PowerShell. Replace `data.jsonl`, URLs, model names, and tokenizer paths with your own values. Run `python evaluate.py --help` to see the CLI help.
+
+## Input files
+
+Each nonblank line must be one JSON object. The main input format is an OpenAI conversation with `messages` and an optional `tools` list:
 
 ```jsonl
 {"messages":[{"role":"user","content":"What is the capital of France?"},{"role":"assistant","content":"Paris."}],"tools":[]}
-{"messages":[{"role":"user","content":"What is 2 + 2?"},{"role":"assistant","content":"Four."}],"tools":[]}
+{"messages":[{"role":"user","content":"What is 2 + 2?"},{"role":"assistant","reasoning_content":"Add the numbers.","content":"Four."}],"tools":[]}
 ```
 
-The script scores the **last assistant message** in each conversation. For perplexity, it uses that message's text and tool calls. For alignment, it compares a final text answer with the latest preceding user message and includes the earlier conversation (including tool results) for the judge. A final assistant tool call without a user-facing answer gets alignment N/A. The `tools` definitions count toward context length, but duplicate detection compares messages without the repeated tool definitions.
+Full evaluation requires a nonempty `messages` list containing an assistant message with nonempty output. It also accepts `{"question":"...","answer":"..."}` and `{"text":"..."}` rows. Alignment is N/A for plain text rows and for assistant tool calls without a user-facing answer. Thinking is N/A for rows without `messages`.
 
-A sample is **thinking** if any message has nonempty `reasoning_content` or contains the literal `</think>` in `content` (including text content parts). Whitespace-only reasoning content is empty. Samples without `messages` are N/A for this metric. The output counts each thinking sample once, even when both markers are present, and reports each marker count separately.
-
-Context length uses the tokenizer's chat template with `tools` when available. If the tokenizer cannot render the chat, it counts tokens in a compact JSON serialization of `messages` and `tools`; `context_tokenization` in each result identifies the method. Use the tokenizer and chat template that match your vLLM server for meaningful token counts.
-
-Context length counting is sequential by default. Set `--context-workers 4` to tokenize rows in four processes. Each process loads its own copy of `--tokenizer`, so choose a worker count that fits available memory. This setting is independent of `--workers`, which controls remote vLLM requests.
-
-To summarize context length alone, stream the JSONL file without loading all rows or calling vLLM:
+Pass one file, several files, or a quoted recursive glob. A glob must match `.jsonl` files:
 
 ```bash
-python evaluate.py data.jsonl --context-only --tokenizer /path/to/matching-tokenizer --context-workers 4 --output-dir context_results
+python evaluate.py '/path/to/dataset/**/*.jsonl' --local-only --tokenizer /path/to/tokenizer --context-workers 4 --output-dir local_results
 ```
 
-Add `--limit 10000` to process only the first 10,000 nonblank rows. This mode writes `summary.json`, `per_sample.jsonl`, and `context_length.png`.
-Context-only mode always shows a `tqdm` bar on stderr. With `--limit`, it shows the percentage and ETA; without a limit, it shows the processed count and rate.
+Files are processed in sorted path order, with duplicate file paths removed. `--limit` applies across all files. Each output row records its `source_file` and `line_number`.
 
-To calculate **context length and thinking status together** in one streaming run, use `--local-only`:
+## Choose a mode
+
+| Mode | Flag | vLLM needed? | Tokenizer needed? | Best for |
+| --- | --- | --- | --- | --- |
+| Full evaluation | None | Yes | Yes, unless context length is skipped | All five metrics, or selected metrics via limits |
+| Context length only | `--context-only` | No | Yes | Large token-length scans |
+| Thinking only | `--thinking-only` | No | No | Large reasoning-marker scans |
+| Context length + thinking | `--local-only` | No | Yes | Both local metrics in one pass |
+
+The three local modes process JSONL in chunks. Full evaluation loads the selected rows into memory before running the metrics. The three mode flags are mutually exclusive.
+
+### 1. Run all five metrics
 
 ```bash
-python evaluate.py '/path/to/dataset/**/*.jsonl' --local-only --tokenizer /path/to/matching-tokenizer --context-workers 4 --output-dir local_results
+python evaluate.py data.jsonl --limit 100 --base-url http://localhost:8000/v1 --model DeepSeek-V4.1-Flash-1017 --judge-model DeepSeek-V4.1-Flash-1017 --tokenizer /path/to/matching-tokenizer --output-dir results
 ```
 
-This uses the same worker processes for token counting and thinking detection, shows a `tqdm` progress bar, and makes no vLLM requests. Without `--limit`, it processes every nonblank row in the matched files. You can set `--limit`, `--context-length-limit`, and `--thinking-limit` separately; the run stops after the last row needed by either metric. The output contains `summary.json`, `per_sample.jsonl`, `context_length.png`, and `thinking.png`.
+`--base-url` is the vLLM API URL, including `/v1`. `--model` and `--judge-model` are model IDs served by vLLM, **not** URLs or local model paths. `--tokenizer` is a Hugging Face tokenizer name or a local directory, **not** an API URL. Use the tokenizer that matches the model whose context length you want to measure.
 
-You can pass one file, multiple files, or a quoted recursive glob:
+If the judge is served at another endpoint, add `--judge-base-url`:
 
 ```bash
-python evaluate.py '/path/to/dataset/**/*.jsonl' --context-only --tokenizer /path/to/matching-tokenizer --context-workers 4 --output-dir context_results
+python evaluate.py data.jsonl --base-url http://perplexity-server:8000/v1 --model perplexity-model --judge-base-url http://judge-server:8000/v1 --judge-model judge-model --tokenizer /path/to/perplexity-model --output-dir results
 ```
 
-Matched files are deduplicated and processed in sorted path order. `--limit` applies across all matched files, and each `per_sample.jsonl` row records `source_file` and the line number within that file. Full evaluations also report `duplicate_source_file` when a duplicate points to another file.
+### 2. Use different sample counts for each metric
 
-The older `{"question":"...","answer":"..."}` and `{"text":"..."}` rows are also accepted. For question-answer rows, perplexity is computed on the answer alone and context length on `question + "\n" + answer`. Text rows use `text` for both and have alignment N/A. Perplexity is `exp(-mean(prompt token logprob))`; the first token's missing logprob is omitted. It measures likelihood under the chosen model, not answer correctness.
-
-## Run
-
-```powershell
-python -m pip install -r requirements.txt
-python evaluate.py data.jsonl --limit 100 --base-url http://localhost:8000/v1 --model your-perplexity-model --judge-model your-judge-model --tokenizer your-tokenizer --output-dir results
+```bash
+python evaluate.py data.jsonl --limit 10000 --perplexity-limit 10000 --alignment-limit 100 --diversity-limit 1000 --context-length-limit 10000 --thinking-limit 10000 --base-url http://localhost:8000/v1 --model my-model --judge-model my-judge --tokenizer /path/to/tokenizer --output-dir sampled_results
 ```
 
-`--tokenizer` defaults to `--model`. If the judge is on another server, use `--judge-base-url http://localhost:8001/v1`. Set `VLLM_API_KEY` or pass `--api-key` when the server requires authentication. `--near-duplicate-threshold` defaults to `0.9`; higher values require closer matches. Set it to `1` for fast exact-only duplicate detection. `--limit` counts nonblank JSONL rows. A vLLM model used for perplexity must support `/v1/completions` with echoed prompt log probabilities. The judge must support `/v1/chat/completions` with JSON object responses.
+Here, at most 10,000 rows are loaded. Perplexity, context length, and thinking use up to 10,000 rows; diversity uses the first 1,000; alignment judges the first 100 *eligible* question-answer rows. A metric limit of `0` skips that metric. An omitted metric limit uses all rows selected by `--limit`.
 
-Use separate metric limits within the rows loaded by `--limit`. For example, `--limit 10000 --perplexity-limit 10000 --alignment-limit 100 --diversity-limit 100` scores 10,000 rows for perplexity, judges the first 100 eligible final text answers, and checks duplicates among the first 100 rows. `--context-length-limit` caps token counting in the same way. Omitted metric limits use all loaded rows; `0` skips a metric. Skipped rows are marked in `per_sample.jsonl` and counted separately in `summary.json`. Alignment errors include server response details, and the summary shows a few examples.
+### 3. Measure context length only
 
-Use `--thinking-limit` to cap thinking detection in a full evaluation. For a very large file, use the streaming, multiprocessing mode without any vLLM or tokenizer arguments:
+```bash
+python evaluate.py data.jsonl --context-only --tokenizer /path/to/tokenizer --context-workers 4 --output-dir context_results
+```
+
+This does not call vLLM. `--context-workers 4` starts four processes, each loading its own tokenizer. Remove `--context-workers` to use one process. Add `--limit 10000` to measure only the first 10,000 nonblank rows.
+
+### 4. Measure thinking percentage only
 
 ```bash
 python evaluate.py data.jsonl --thinking-only --thinking-workers 8 --output-dir thinking_results
 ```
 
-This mode parses JSONL in chunks across processes and writes results as it goes. `--limit` and `--thinking-limit` also work here. In a full evaluation, thinking detection uses processes when at least 1,000 rows are selected and `--thinking-workers` exceeds 1; smaller selections run in one process to avoid startup overhead.
+This needs no model, tokenizer, or vLLM server. A sample is **thinking** when any message has nonempty `reasoning_content` or contains the literal `</think>` in `content`. Whitespace-only reasoning content is empty. The match for `</think>` is case-sensitive. Samples with both markers count once as thinking, while the two marker counts are also reported separately. Add `--limit 10000` to inspect a subset.
 
-Remote evaluation uses four concurrent HTTP workers by default. Use `--workers 8` if your vLLM server can handle more simultaneous requests, or `--workers 1` for sequential requests. The tokenizer and duplicate checks run before the remote phase. Results are written in input order even when requests finish out of order.
+### 5. Measure context length and thinking together
 
-The full output directory contains `per_sample.jsonl`, `summary.json`, and five PNGs: `perplexity.png`, `alignment.png`, `diversity.png`, `context_length.png`, and `thinking.png`. Thinking-only mode writes `per_sample.jsonl`, `summary.json`, and `thinking.png`. Each row records the source line number and any metric errors. A failed remote metric is reported as an error rather than a score, and the process exits nonzero after writing the available results.
+```bash
+python evaluate.py data.jsonl --local-only --tokenizer /path/to/tokenizer --context-workers 4 --output-dir local_results
+```
 
-In a terminal, `tqdm` shows completed samples, speed, ETA, and the latest completed source line. When output is redirected to a log, the script prints a progress line every 10 completed samples.
+This reads each row once and computes both metrics in the same worker processes. It makes no vLLM requests. In this mode, `--context-workers` controls both checks; `--thinking-workers` does not apply. You can also set separate limits, for example `--context-length-limit 10000 --thinking-limit 50000`.
 
-Near duplicates are matched against earlier unique rows using RapidFuzz's normalized character similarity. This still has quadratic worst-case comparisons across many unique samples, but the comparisons run in optimized native code. The duplicate check duration is printed before remote evaluation starts.
+### 6. Run only perplexity, alignment, or diversity
+
+The remaining single-metric cases use full mode. Full mode still requires `--base-url`, `--model`, and `--judge-model` even when their metric limits are `0`. A skipped metric makes no corresponding vLLM request. Set `--context-length-limit 0` to avoid loading a tokenizer.
+
+Perplexity only:
+
+```bash
+python evaluate.py data.jsonl --limit 1000 --base-url http://localhost:8000/v1 --model my-model --judge-model my-model --alignment-limit 0 --diversity-limit 0 --context-length-limit 0 --thinking-limit 0 --output-dir perplexity_results
+```
+
+Alignment only:
+
+```bash
+python evaluate.py data.jsonl --limit 1000 --base-url http://localhost:8000/v1 --model my-judge --judge-model my-judge --perplexity-limit 0 --diversity-limit 0 --context-length-limit 0 --thinking-limit 0 --output-dir alignment_results
+```
+
+Diversity only, with fast exact-match checking (`--near-duplicate-threshold 1`):
+
+```bash
+python evaluate.py data.jsonl --limit 10000 --base-url http://localhost:8000/v1 --model unused --judge-model unused --perplexity-limit 0 --alignment-limit 0 --context-length-limit 0 --thinking-limit 0 --near-duplicate-threshold 1 --output-dir diversity_results
+```
+
+The diversity-only command makes no HTTP requests, so `--base-url`, `--model`, and `--judge-model` can be placeholders. Remove `--near-duplicate-threshold 1` to also search for near duplicates at the default threshold of `0.9`.
+
+## Flag reference
+
+### Input, output, and limits
+
+| Argument | Meaning | Default |
+| --- | --- | --- |
+| `input` | One or more JSONL paths or quoted glob patterns; required | None |
+| `--output-dir DIR` | Directory for JSON and PNG results | `evaluation_output` |
+| `--limit N` | Read at most N nonblank rows across all matched files; must be at least 1 | All rows |
+| `--perplexity-limit N` | Score the first N selected rows; `0` skips perplexity | All selected rows |
+| `--alignment-limit N` | Judge the first N eligible question-answer rows; `0` skips alignment | All eligible rows |
+| `--diversity-limit N` | Compare duplicates among the first N selected rows; `0` skips diversity | All selected rows |
+| `--context-length-limit N` | Count tokens for the first N selected rows; `0` skips context length | All selected rows |
+| `--thinking-limit N` | Check the first N selected rows; `0` skips thinking | All selected rows |
+
+In `--context-only` and `--thinking-only`, the corresponding metric limit also stops the file scan. In `--local-only`, the scan stops once both requested metric limits are reached. If either local metric limit is omitted, that metric runs over the entire dataset unless `--limit` is set.
+
+### Evaluation modes and workers
+
+| Flag | Meaning | Default |
+| --- | --- | --- |
+| `--context-only` | Stream context length only | Off |
+| `--thinking-only` | Stream thinking only | Off |
+| `--local-only` | Stream context length and thinking together | Off |
+| `--context-workers N` | Processes for token counting; in `--local-only`, also performs thinking detection | `1` |
+| `--thinking-workers N` | Processes for `--thinking-only`; in full mode, used for thinking when at least 1,000 rows are selected | `4` |
+| `--workers N` | Concurrent HTTP workers in full mode; threads, not processes | `4` |
+
+Worker counts must be at least 1. More tokenizer workers use more memory because each process loads its own tokenizer. `--workers` only affects vLLM requests.
+
+### vLLM, tokenizer, and duplicate matching
+
+| Flag | Meaning | Default |
+| --- | --- | --- |
+| `--base-url URL` | Perplexity vLLM API base URL, such as `http://localhost:8000/v1` | Required in full mode |
+| `--model ID` | Model ID served by vLLM for perplexity | Required in full mode |
+| `--judge-base-url URL` | Separate vLLM API URL for alignment | `--base-url` |
+| `--judge-model ID` | Model ID served by vLLM for alignment | Required in full mode |
+| `--tokenizer NAME_OR_PATH` | Hugging Face tokenizer name or local directory for context length | `--model` |
+| `--api-key KEY` | Bearer token for vLLM; can also set `VLLM_API_KEY` | `VLLM_API_KEY`, if set |
+| `--timeout SECONDS` | Timeout for each HTTP request; must be positive | `120` |
+| `--near-duplicate-threshold FLOAT` | Similarity cutoff for near duplicates, in `(0, 1]`; `1` checks exact matches only | `0.9` |
+| `-h`, `--help` | Show command help | N/A |
+
+The perplexity server must support echoed prompt log probabilities on `/v1/completions`. The judge must support JSON responses on `/v1/chat/completions`. If the judge uses a separate server, `--api-key` is sent to both servers.
+
+## Reading the results
+
+Every mode writes `summary.json` with aggregate counts and `per_sample.jsonl` with one result per selected row. The PNG files depend on the mode:
+
+| Mode | PNG files |
+| --- | --- |
+| Full | `perplexity.png`, `alignment.png`, `diversity.png`, `context_length.png`, `thinking.png` |
+| `--context-only` | `context_length.png` |
+| `--thinking-only` | `thinking.png` |
+| `--local-only` | `context_length.png`, `thinking.png` |
+
+In full mode, `summary.json` reports metric counts, averages or rates, skipped rows, and remote errors. `per_sample.jsonl` records metric values, statuses, and errors. `not_applicable` means the input cannot be judged for that metric; `skipped` means a limit disabled it. Alignment and thinking rates use only rows actually evaluated for those metrics.
+
+The terminal shows progress with `tqdm`. With `--limit`, streaming modes can show a percentage and ETA. Without `--limit`, they show the processed count and rate because the total row count is unknown. Full mode shows separate stages for thinking, duplicates, token counting, and remote evaluation.
+
+## How each metric is calculated
+
+- **Perplexity:** Scores the final assistant output, or the `answer`/`text` field in the older formats. It computes `exp(-mean(prompt token log probability))`, omitting the first token when its log probability is unavailable. This is a likelihood measure, not a correctness score.
+- **Alignment:** The judge checks whether the final text answer addresses the latest previous user question. A relevant refusal or explicit statement that the answer is unknown can count as aligned. Tool calls without a final text answer are N/A. Judge errors appear in the output, and full mode exits with a nonzero status if any remote metric fails.
+- **Diversity:** Normalizes Unicode, case, and punctuation, then checks exact duplicates and RapidFuzz similarity against earlier unique rows. `tools` definitions are excluded from duplicate comparisons. Near-duplicate matching can become slow for many unique rows; use `--diversity-limit` or set the threshold to `1` for fast exact-only checking.
+- **Context length:** Uses the tokenizer's chat template with `messages` and `tools` when possible. Otherwise it counts tokens in a compact serialization of those fields. `context_tokenization` in each row tells you which method was used.
+- **Thinking:** Checks every message's `reasoning_content` and `content` fields using local code. `thinking_percentage` and `non_thinking_percentage` exclude N/A and skipped rows.
