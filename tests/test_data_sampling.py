@@ -315,11 +315,10 @@ def test_global_workers_process_sources_concurrently(tmp_path, monkeypatch):
 @pytest.mark.parametrize("mode,source_total,think,no_think,total,expected", [
     ("percentage", 90, 50, 50, 5, "sum of source_total values must equal 100"),
     ("absolute", 4, 50, 50, 5, "sum of source_total values must equal 5"),
-    ("absolute", 4, 20, 80, 4, "only 3 eligible rows"),
     ("absolute", 3, 40, 50, 3, "think and no_think must sum to 100"),
     ("absolute", 3, 101, -1, 3, "percentage between 0 and 100"),
 ])
-def test_invalid_or_unavailable_quotas_fail_before_writing(
+def test_invalid_quotas_fail_before_writing(
     tmp_path, mode, source_total, think, no_think, total, expected
 ):
     source = tmp_path / "data" / "one.jsonl"
@@ -446,15 +445,59 @@ def test_sources_cannot_share_an_output_path(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
-def test_sampling_error_is_written_to_log(tmp_path):
+def test_insufficient_source_is_skipped_and_logged(tmp_path):
     source = tmp_path / "data" / "one.jsonl"
     write_jsonl(source, [sample("no reasoning")])
     config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=2,
                           sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
                                     "source_total": 2, "think": 100, "no_think": 0}])
-    with pytest.raises(ValueError, match="only 1 eligible row"):
-        data_sampling.run(config)
+    summary = data_sampling.run(config)
     log = (tmp_path / "sampling.log").read_text(encoding="utf-8")
-    assert "Run failed" in log
+    assert "Source 1 skipped" in log
     assert "source_total requires 2" in log
-    assert not (tmp_path / "out").exists()
+    assert summary["sampled_total"] == 0
+    assert summary["shortfall"] == 2
+    assert summary["skipped_sources"] == 1
+    assert summary["sources"][0]["status"] == "skipped_insufficient_rows"
+    assert summary["thinking"]["think_percentage"] is None
+    assert read_jsonl(tmp_path / "out" / "one.jsonl") == []
+
+
+def test_malformed_rows_are_skipped_while_other_sources_finish(tmp_path, monkeypatch):
+    bad_source = tmp_path / "data" / "bad.jsonl"
+    good_source = tmp_path / "data" / "good.jsonl"
+    bad_source.parent.mkdir(parents=True)
+    bad_source.write_text(
+        "{bad JSON}\n" + json.dumps({"messages": []}) + "\n" +
+        json.dumps(sample("bad tools", tools="not a list")) + "\n" +
+        json.dumps(sample("one good row")) + "\n", encoding="utf-8"
+    )
+    good_rows = [sample("good one"), sample("good </think>")]
+    write_jsonl(good_source, good_rows)
+
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return [1, 2, 3]
+
+    monkeypatch.setattr(data_sampling.AutoTokenizer, "from_pretrained",
+                        lambda name: FakeTokenizer())
+    config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=4,
+                          tokenizer="fake-tokenizer", sources=[
+                              {"input_path": "data/bad.jsonl", "output_path": "out/bad.jsonl",
+                               "source_total": 2, "think": 0, "no_think": 100},
+                              {"input_path": "data/good.jsonl", "output_path": "out/good.jsonl",
+                               "source_total": 2, "think": 50, "no_think": 50},
+                          ])
+    summary = data_sampling.run(config)
+    assert read_jsonl(tmp_path / "out" / "bad.jsonl") == []
+    assert read_jsonl(tmp_path / "out" / "good.jsonl") == good_rows
+    assert summary["sources"][0]["invalid_sample_errors"] == 3
+    assert summary["sources"][0]["eligible"] == {"no_think": 1, "think": 0}
+    assert summary["sources"][0]["source_shortfall"] == 2
+    assert summary["sources"][1]["status"] == "sampled"
+    assert summary["sampled_total"] == 2
+    assert summary["shortfall"] == 2
+    assert summary["context_length"]["count"] == 2
+    assert (tmp_path / "sampling_context_length.png").read_bytes().startswith(
+        b"\x89PNG\r\n\x1a\n"
+    )
