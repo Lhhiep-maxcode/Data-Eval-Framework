@@ -65,16 +65,18 @@ def test_percentage_sampling_filters_with_chat_template_and_explicit_outputs(tmp
                           mode="percentage", total_samples=4, seed=7,
                           sources=[
                               {"input_path": str(nested / "*.jsonl"),
-                               "output_path": str(first_output), "think": 25, "no_think": 25,
+                               "output_path": str(first_output), "source_total": 50,
+                               "think": 50, "no_think": 50,
                                "min_context_length": -1, "max_context_length": 4},
                               {"input_path": str(second), "output_path": str(second_output),
-                               "think": 25, "no_think": 25,
+                               "source_total": 50, "think": 50, "no_think": 50,
                                "min_context_length": 4, "max_context_length": -1},
                           ])
     summary = data_sampling.run(config)
     assert summary["total_samples"] == 4
     assert summary["sources"][0]["eligible"] == {"no_think": 1, "think": 2}
     assert summary["sources"][0]["sampled"] == {"no_think": 1, "think": 1}
+    assert summary["sources"][0]["source_target"] == 2
     assert summary["sources"][1]["sampled"] == {"no_think": 1, "think": 1}
     assert len(read_jsonl(first_output)) == 2
     assert len(read_jsonl(second_output)) == 2
@@ -94,7 +96,7 @@ def test_absolute_sampling_without_length_filter_needs_no_tokenizer(tmp_path, mo
     config = write_config(tmp_path / "sampling.yaml",
                           mode="absolute", total_samples=3, seed=3,
                           sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
-                                    "think": 1, "no_think": 2,
+                                    "source_total": 3, "think": 33, "no_think": 67,
                                     "min_context_length": -1, "max_context_length": -1}])
     first_summary = data_sampling.run(config)
     first_output = (tmp_path / "out" / "one.jsonl").read_text(encoding="utf-8")
@@ -121,7 +123,7 @@ def test_cli_loads_local_tokenizer_and_applies_its_chat_template(tmp_path):
     config = write_config(tmp_path / "sampling.yaml",
                           tokenizer="tokenizer", mode="absolute", total_samples=2,
                           sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
-                                    "think": 1, "no_think": 1,
+                                    "source_total": 2, "think": 50, "no_think": 50,
                                     "min_context_length": 1, "max_context_length": -1}])
     assert data_sampling.main([str(config), "--global-workers", "1",
                                "--micro-workers", "2"]) == 0
@@ -141,9 +143,11 @@ def test_parallel_sampling_matches_sequential_across_chunks(tmp_path):
     config = write_config(tmp_path / "sampling.yaml",
                           mode="absolute", total_samples=80, seed=17,
                           sources=[{"input_path": "data/first.jsonl",
-                                    "output_path": "out/first.jsonl", "think": 20, "no_think": 20},
+                                    "output_path": "out/first.jsonl", "source_total": 40,
+                                    "think": 50, "no_think": 50},
                                    {"input_path": "data/second.jsonl",
-                                    "output_path": "out/second.jsonl", "think": 20, "no_think": 20}])
+                                    "output_path": "out/second.jsonl", "source_total": 40,
+                                    "think": 50, "no_think": 50}])
     data_sampling.run(config, global_workers=1, micro_workers=1)
     sequential = [(tmp_path / "out" / name).read_bytes()
                   for name in ("first.jsonl", "second.jsonl")]
@@ -161,9 +165,11 @@ def test_global_workers_process_sources_concurrently(tmp_path, monkeypatch):
                           log_interval_seconds=0.005, mode="absolute", total_samples=2,
                           global_workers=2, micro_workers=1,
                           sources=[{"input_path": "data/first.jsonl",
-                                    "output_path": "out/first.jsonl", "think": 0, "no_think": 1},
+                                    "output_path": "out/first.jsonl", "source_total": 1,
+                                    "think": 0, "no_think": 100},
                                    {"input_path": "data/second.jsonl",
-                                    "output_path": "out/second.jsonl", "think": 0, "no_think": 1}])
+                                    "output_path": "out/second.jsonl", "source_total": 1,
+                                    "think": 0, "no_think": 100}])
     original = data_sampling.row_bucket
     lock = threading.Lock()
     active = 0
@@ -192,13 +198,15 @@ def test_global_workers_process_sources_concurrently(tmp_path, monkeypatch):
     assert "Run completed" in log
 
 
-@pytest.mark.parametrize("mode,think,no_think,total,expected", [
-    ("percentage", 40, 50, 5, "must equal 100"),
-    ("absolute", 2, 2, 5, "must equal 5"),
-    ("absolute", 2, 1, 3, "eligible think rows"),
+@pytest.mark.parametrize("mode,source_total,think,no_think,total,expected", [
+    ("percentage", 90, 50, 50, 5, "sum of source_total values must equal 100"),
+    ("absolute", 4, 50, 50, 5, "sum of source_total values must equal 5"),
+    ("absolute", 3, 20, 80, 3, "eligible think rows"),
+    ("absolute", 3, 40, 50, 3, "think and no_think must sum to 100"),
+    ("absolute", 3, 101, -1, 3, "percentage between 0 and 100"),
 ])
 def test_invalid_or_unavailable_quotas_fail_before_writing(
-    tmp_path, mode, think, no_think, total, expected
+    tmp_path, mode, source_total, think, no_think, total, expected
 ):
     source = tmp_path / "data" / "one.jsonl"
     write_jsonl(source, [sample("a"), sample("b"), sample("c")])
@@ -206,10 +214,30 @@ def test_invalid_or_unavailable_quotas_fail_before_writing(
     config = write_config(tmp_path / "sampling.yaml", mode=mode, total_samples=total,
                           sources=[{"input_path": str(source),
                                     "output_path": str(output / "one.jsonl"),
+                                    "source_total": source_total,
                                     "think": think, "no_think": no_think}])
     with pytest.raises(ValueError, match=expected):
         data_sampling.run(config)
     assert not output.exists()
+
+
+def test_rounding_preserves_source_and_thinking_totals(tmp_path):
+    first = tmp_path / "data" / "a.jsonl"
+    second = tmp_path / "data" / "b.jsonl"
+    write_jsonl(first, [sample("a1"), sample("a2"), sample("a3 </think>")])
+    write_jsonl(second, [sample("b1"), sample("b2 </think>")])
+    config = write_config(tmp_path / "sampling.yaml", mode="percentage", total_samples=5,
+                          sources=[{"input_path": "data/a.jsonl", "output_path": "out/a.jsonl",
+                                    "source_total": 50, "think": 50, "no_think": 50},
+                                   {"input_path": "data/b.jsonl", "output_path": "out/b.jsonl",
+                                    "source_total": 50, "think": 50, "no_think": 50}])
+    summary = data_sampling.run(config)
+    assert [source["source_target"] for source in summary["sources"]] == [3, 2]
+    assert [source["sampled"] for source in summary["sources"]] == [
+        {"no_think": 2, "think": 1}, {"no_think": 1, "think": 1}
+    ]
+    assert len(read_jsonl(tmp_path / "out" / "a.jsonl")) == 3
+    assert len(read_jsonl(tmp_path / "out" / "b.jsonl")) == 2
 
 
 def test_overlapping_source_patterns_are_rejected(tmp_path):
@@ -218,9 +246,11 @@ def test_overlapping_source_patterns_are_rejected(tmp_path):
     config = write_config(tmp_path / "sampling.yaml",
                           mode="absolute", total_samples=1,
                           sources=[{"input_path": "data/*.jsonl",
-                                    "output_path": "out/first.jsonl", "think": 0, "no_think": 1},
+                                    "output_path": "out/first.jsonl", "source_total": 1,
+                                    "think": 0, "no_think": 100},
                                    {"input_path": "data/one.jsonl",
-                                    "output_path": "out/second.jsonl", "think": 0, "no_think": 0}])
+                                    "output_path": "out/second.jsonl", "source_total": 0,
+                                    "think": 0, "no_think": 100}])
     with pytest.raises(ValueError, match="matched more than once"):
         data_sampling.run(config)
 
@@ -232,8 +262,8 @@ def test_glob_sources_merge_into_their_configured_output(tmp_path):
     write_jsonl(second, [sample("second </think>")])
     config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=2,
                           sources=[{"input_path": "data/**/*.jsonl",
-                                    "output_path": "out/merged.jsonl", "think": 1,
-                                    "no_think": 1}])
+                                    "output_path": "out/merged.jsonl", "source_total": 2,
+                                    "think": 50, "no_think": 50}])
     summary = data_sampling.run(config)
     assert read_jsonl(tmp_path / "out" / "merged.jsonl") == [sample("first"),
                                                                sample("second </think>")]
@@ -246,8 +276,8 @@ def test_output_path_cannot_overwrite_any_input(tmp_path):
     config = write_config(tmp_path / "sampling.yaml",
                           mode="absolute", total_samples=1,
                           sources=[{"input_path": "data/one.jsonl",
-                                    "output_path": "data/one.jsonl", "think": 0,
-                                    "no_think": 1}])
+                                    "output_path": "data/one.jsonl", "source_total": 1,
+                                    "think": 0, "no_think": 100}])
     with pytest.raises(ValueError, match="overwrite an input file"):
         data_sampling.run(config)
     assert read_jsonl(source) == [sample("answer")]
@@ -258,9 +288,9 @@ def test_sources_cannot_share_an_output_path(tmp_path):
         write_jsonl(tmp_path / "data" / f"{name}.jsonl", [sample(name)])
     config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=2,
                           sources=[{"input_path": "data/a.jsonl", "output_path": "out/all.jsonl",
-                                    "think": 0, "no_think": 1},
+                                    "source_total": 1, "think": 0, "no_think": 100},
                                    {"input_path": "data/b.jsonl", "output_path": "out/all.jsonl",
-                                    "think": 0, "no_think": 1}])
+                                    "source_total": 1, "think": 0, "no_think": 100}])
     with pytest.raises(ValueError, match="same output_path"):
         data_sampling.run(config)
     assert not (tmp_path / "out").exists()
@@ -271,7 +301,7 @@ def test_sampling_error_is_written_to_log(tmp_path):
     write_jsonl(source, [sample("no reasoning")])
     config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=1,
                           sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
-                                    "think": 1, "no_think": 0}])
+                                    "source_total": 1, "think": 100, "no_think": 0}])
     with pytest.raises(ValueError, match="eligible think rows"):
         data_sampling.run(config)
     log = (tmp_path / "sampling.log").read_text(encoding="utf-8")

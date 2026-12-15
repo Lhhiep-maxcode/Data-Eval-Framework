@@ -100,7 +100,7 @@ def load_config(config_path):
     sources = []
     all_files = set()
     output_paths = set()
-    quota_sum = Decimal(0) if mode == "percentage" else 0
+    source_total_sum = Decimal(0) if mode == "percentage" else 0
     for source_index, item in enumerate(raw_sources):
         if not isinstance(item, dict):
             raise ValueError(f"sources[{source_index}] must be a mapping")
@@ -124,14 +124,21 @@ def load_config(config_path):
                 raise ValueError(f"sources[{source_index}].{name} must be -1 or a nonnegative integer")
         if minimum != -1 and maximum != -1 and minimum > maximum:
             raise ValueError(f"sources[{source_index}] has min_context_length above max_context_length")
+        total_name = f"sources[{source_index}].source_total"
+        if "source_total" not in item:
+            raise ValueError(f"{total_name} is required")
+        source_total = (parse_percentage(item["source_total"], total_name)
+                        if mode == "percentage"
+                        else nonnegative_integer(item["source_total"], total_name))
+        source_total_sum += source_total
         quotas = {}
         for bucket in BUCKETS:
             name = f"sources[{source_index}].{bucket}"
             if bucket not in item:
                 raise ValueError(f"{name} is required")
-            quotas[bucket] = (parse_percentage(item[bucket], name) if mode == "percentage"
-                              else nonnegative_integer(item[bucket], name))
-            quota_sum += quotas[bucket]
+            quotas[bucket] = parse_percentage(item[bucket], name)
+        if sum(quotas.values()) != 100:
+            raise ValueError(f"sources[{source_index}].think and no_think must sum to 100")
 
         files = source_files(pattern, config_dir)
         for file in files:
@@ -139,6 +146,7 @@ def load_config(config_path):
                 raise ValueError(f"source file matched more than once: {file}")
             all_files.add(file)
         sources.append({"input_path": pattern, "output_path": output_path,
+                        "source_total": source_total,
                         "files": files, "quotas": quotas,
                         "min_context_length": minimum, "max_context_length": maximum})
 
@@ -150,8 +158,8 @@ def load_config(config_path):
     if log_path in all_files or log_path in output_paths or log_path in (summary_path, config_path):
         raise ValueError(f"log_path would overwrite a data or configuration file: {log_path}")
     expected = Decimal(100) if mode == "percentage" else total
-    if quota_sum != expected:
-        raise ValueError(f"sum of think and no_think quotas must equal {expected}, got {quota_sum}")
+    if source_total_sum != expected:
+        raise ValueError(f"sum of source_total values must equal {expected}, got {source_total_sum}")
     tokenizer_name = raw.get("tokenizer")
     if any(source["min_context_length"] != -1 or source["max_context_length"] != -1
            for source in sources):
@@ -358,17 +366,26 @@ def sample_source(source_index, source, micro_workers, tokenizer_name, selected,
     return seen, written
 
 
-def percentage_targets(sources, total):
-    entries = [(index, bucket, source["quotas"][bucket])
-               for index, source in enumerate(sources) for bucket in BUCKETS]
-    exact = [Decimal(total) * percentage / 100 for _, _, percentage in entries]
+def apportion(total, percentages):
+    exact = [Decimal(total) * percentage / 100 for percentage in percentages]
     targets = [int(value) for value in exact]
     remaining = total - sum(targets)
-    order = sorted(range(len(entries)), key=lambda index: (-(exact[index] - targets[index]), index))
+    order = sorted(range(len(percentages)),
+                   key=lambda index: (-(exact[index] - targets[index]), index))
     for index in order[:remaining]:
         targets[index] += 1
-    return {(source_index, bucket): target
-            for (source_index, bucket, _), target in zip(entries, targets)}
+    return targets
+
+
+def sample_targets(sources, mode, total):
+    source_counts = (apportion(total, [source["source_total"] for source in sources])
+                     if mode == "percentage" else
+                     [source["source_total"] for source in sources])
+    targets = {}
+    for index, (source, source_count) in enumerate(zip(sources, source_counts)):
+        bucket_counts = apportion(source_count, [source["quotas"][bucket] for bucket in BUCKETS])
+        targets.update({(index, bucket): count for bucket, count in zip(BUCKETS, bucket_counts)})
+    return targets
 
 
 def _run_sampling(config, global_workers, micro_workers, logger):
@@ -402,18 +419,15 @@ def _run_sampling(config, global_workers, micro_workers, logger):
                     counts[(index, bucket)] += bucket_counts[bucket]
                 line_count += processed
 
-        if config["mode"] == "percentage":
-            targets = percentage_targets(config["sources"], config["total_samples"])
-        else:
-            targets = {(index, bucket): source["quotas"][bucket]
-                       for index, source in enumerate(config["sources"]) for bucket in BUCKETS}
+        targets = sample_targets(config["sources"], config["mode"], config["total_samples"])
         for (index, bucket), target in targets.items():
             available = counts[(index, bucket)]
             if available < target:
                 raise ValueError(f"source {config['sources'][index]['input_path']!r} has {available} eligible "
                                  f"{bucket} rows, but the quota requires {target}")
         for index, source in enumerate(config["sources"]):
-            logger.info("Source %d quota: %d think, %d no_think -> %s", index + 1,
+            logger.info("Source %d quota: %d total (%d think, %d no_think) -> %s", index + 1,
+                        targets[(index, "think")] + targets[(index, "no_think")],
                         targets[(index, "think")], targets[(index, "no_think")],
                         source["output_path"])
 
@@ -459,6 +473,11 @@ def _run_sampling(config, global_workers, micro_workers, logger):
         "sources": [
             {"input_path": source["input_path"], "output_path": str(source["output_path"]),
              "files": [str(file) for file in source["files"]],
+             "source_total": (float(source["source_total"]) if config["mode"] == "percentage"
+                              else source["source_total"]),
+             "source_target": targets[(index, "think")] + targets[(index, "no_think")],
+             "think_percentage": float(source["quotas"]["think"]),
+             "no_think_percentage": float(source["quotas"]["no_think"]),
              "eligible": {bucket: counts[(index, bucket)] for bucket in BUCKETS},
              "sampled": {bucket: written[(index, bucket)] for bucket in BUCKETS},
              "min_context_length": source["min_context_length"],

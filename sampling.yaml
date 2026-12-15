@@ -12,14 +12,16 @@ micro_workers: 4           # processing lanes per active source (up to 2 x 4)
 sources:
   - input_path: data/source_a/**/*.jsonl
     output_path: sampled_data/source_a.jsonl
-    no_think: 30               # 30% of total_samples
-    think: 20                  # 20% of total_samples
+    source_total: 50           # 50% of total_samples in percentage mode
+    no_think: 60               # 60% of this source's allocated samples
+    think: 40                  # 40% of this source's allocated samples
     min_context_length: -1     # -1 disables this bound
     max_context_length: 8192   # inclusive token count after chat template
 
   - input_path: data/source_b.jsonl
     output_path: sampled_data/source_b.jsonl
-    no_think: 25
-    think: 25
+    source_total: 50
+    no_think: 50
+    think: 50
     min_context_length: 128
     max_context_length: -1

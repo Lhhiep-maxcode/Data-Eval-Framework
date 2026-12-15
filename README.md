@@ -38,23 +38,25 @@ micro_workers: 4
 sources:
   - input_path: 'data/source_a/**/*.jsonl'
     output_path: sampled_data/source_a.jsonl
-    no_think: 30
-    think: 20
+    source_total: 50
+    no_think: 60
+    think: 40
     min_context_length: -1
     max_context_length: 8192
   - input_path: data/source_b.jsonl
     output_path: sampled_data/source_b.jsonl
-    no_think: 25
-    think: 25
+    source_total: 50
+    no_think: 50
+    think: 50
     min_context_length: 128
     max_context_length: -1
 ```
 
-The four percentages add to **100**. The tool selects 1,000 rows total: 300 non-thinking and 200 thinking from source A, plus 250 of each from source B. A glob's quota applies across all files it matches, and its selected rows are merged into that source's single `output_path`. If a percentage produces a fractional row count, the tool uses largest-remainder rounding so the final counts still add to `total_samples`.
+The `source_total` values add to **100%**, so each source receives 500 of the 1,000 rows. Within source A, 60% are non-thinking (300 rows) and 40% are thinking (200 rows). Source B contributes 250 of each. Each source's `think` and `no_think` values must add to **100%**. A glob's allocation applies across all matched files, which are merged into that source's `output_path`.
 
 ### Absolute mode
 
-Change `mode` to `absolute` and replace percentages with counts:
+Change `mode` to `absolute` and express each `source_total` as a row count. The `think` and `no_think` values remain percentages:
 
 ```yaml
 summary_path: sampled_data/sampling_summary.json
@@ -68,19 +70,21 @@ micro_workers: 4
 sources:
   - input_path: 'data/source_a/**/*.jsonl'
     output_path: sampled_data/source_a.jsonl
-    no_think: 300
-    think: 200
+    source_total: 500
+    no_think: 60
+    think: 40
     min_context_length: -1
     max_context_length: -1
   - input_path: data/source_b.jsonl
     output_path: sampled_data/source_b.jsonl
-    no_think: 250
-    think: 250
+    source_total: 500
+    no_think: 50
+    think: 50
     min_context_length: -1
     max_context_length: -1
 ```
 
-The four counts must add to **1,000**. No tokenizer is needed when every context bound is `-1`.
+The two `source_total` counts add to **1,000**. No tokenizer is needed when every context bound is `-1`.
 
 ### Sampling YAML fields
 
@@ -98,12 +102,15 @@ The four counts must add to **1,000**. No tokenizer is needed when every context
 | `sources` | List of source entries; each entry has its own input and output path |
 | `sources[].input_path` | One JSONL file or a recursive glob matching several JSONL files |
 | `sources[].output_path` | One concrete `.jsonl` file for all sampled rows from that source entry |
-| `sources[].think` | Thinking quota: percent of total in percentage mode, row count in absolute mode |
-| `sources[].no_think` | Non-thinking quota: percent of total or row count |
+| `sources[].source_total` | Required: source's percent of `total_samples` in percentage mode (all sources sum to 100), or source's row count in absolute mode (all sources sum to `total_samples`) |
+| `sources[].think` | Percentage of this source's allocated rows that should be thinking, from 0 to 100 |
+| `sources[].no_think` | Percentage of this source's allocated rows that should be non-thinking, from 0 to 100; together with `think`, must sum to 100 |
 | `sources[].min_context_length` | Inclusive minimum tokens after the chat template; `-1` disables the minimum; default `-1` |
 | `sources[].max_context_length` | Inclusive maximum tokens after the chat template; `-1` disables the maximum; default `-1` |
 
 A sample is thinking when any message has nonempty `reasoning_content` or contains `</think>` in `content`. The sampler checks each row's `messages` and optional `tools` fields. When a context bound is active, it uses `tokenizer.apply_chat_template(..., tokenize=True)` and passes the `tools` definitions; a tokenizer without a working chat template causes an error. Filtering happens before quotas are filled. If too few rows survive for any source and thinking category, the run fails before creating output files. The tool scans input twice: first to count eligible rows, then to write the selected rows. Both scans can run multiple source entries at once; each active source processes its own file chunks in parallel. With `global_workers: 2` and `micro_workers: 4`, up to eight processing lanes run at once. If there are fewer than two source entries, fewer lanes are active. Each process using context filters loads its own tokenizer, so choose counts that fit available memory. Output stays in source order and is repeatable for the same seed, regardless of worker counts.
+
+When percentages produce fractional rows, the sampler first rounds source allocations, then rounds each source's thinking split. It uses the largest remainders at each step, so the requested `total_samples` and every source allocation remain exact. Ties follow source order; within a source, `no_think` receives a tied remainder first. The summary reports each source's requested `source_total`, allocated row count, and final thinking counts.
 
 For example, `input_path: '/datasets/legal/**/*.jsonl'` and `output_path: '/results/legal.jsonl'` combine selected rows from every matching input file into `/results/legal.jsonl`. Input files are read in sorted path order, and selected rows preserve that order. Each source entry needs a distinct output file; overlapping input patterns and outputs that overwrite any input are rejected. The tool replaces the configured output files and summary file. The summary records eligible and selected counts, the matched input files, and each source's output path.
 
