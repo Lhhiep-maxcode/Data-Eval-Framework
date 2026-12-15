@@ -2,14 +2,16 @@
 summary_path: sampled_data/sampling_summary.json
 log_path: sampled_data/sampling.log
 log_interval_seconds: 30   # write a progress heartbeat every 30 seconds
-tokenizer: /path/to/tokenizer
+tokenizer: /path/to/tokenizer  # also creates sampling_context_length.png beside summary_path
 mode: percentage             # percentage or absolute
 total_samples: 1000           # required in both modes
 seed: 42
 global_workers: 2          # source entries processed at the same time
 micro_workers: 4           # processing lanes per active source (up to 2 x 4)
+resume: true               # skip outputs with the exact requested total and think/no_think split
 
 sources:
+  # If a requested think/no_think split is unavailable, use the eligible source's natural ratio.
   - input_path: data/source_a/**/*.jsonl
     output_path: sampled_data/source_a.jsonl
     source_total: 50           # 50% of total_samples in percentage mode

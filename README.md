@@ -21,6 +21,14 @@ python data_sampling.py sampling.yaml --global-workers 2 --micro-workers 4
 
 The config argument defaults to `sampling.yaml`. Set `global_workers` and `micro_workers` in the YAML file, or override them with the two CLI flags. Relative paths in the YAML file are resolved from the YAML file's directory. The command prints the persistent log path when sampling begins.
 
+To continue a run, set `resume: true` in the YAML file or pass `--resume` on the command line:
+
+```bash
+python data_sampling.py sampling.yaml --resume
+```
+
+The sampler checks each existing output JSONL file. If its valid row count matches the source's allocated total **and** its `think`/`no_think` counts match the requested split after rounding, that source is skipped without scanning its input or rewriting its output. Missing, malformed, or mismatched outputs are sampled again. The check reads existing outputs, but does not load a tokenizer. The progress bar and log show the resume check; the summary records `resumed_sources` and each source's `status` (`resumed` or `sampled`). For a resumed source, `eligible` is `null` because its input was not scanned. Context lengths and the PNG chart are still computed from all final output files when `tokenizer` is configured.
+
 The sampler appends timestamped progress to `log_path`, including each source's start and finish, eligible and selected counts, periodic processed-row totals, and errors. The `tqdm` bars remain visible in the terminal. To watch the log while the sampler runs, use `tail -f sampled_data/sampling.log` in Bash or `Get-Content sampled_data/sampling.log -Wait` in PowerShell.
 
 ### Percentage mode
@@ -84,7 +92,7 @@ sources:
     max_context_length: -1
 ```
 
-The two `source_total` counts add to **1,000**. No tokenizer is needed when every context bound is `-1`.
+The two `source_total` counts add to **1,000**. No tokenizer is needed when every context bound is `-1`, but a tokenizer is needed to produce the context-length chart.
 
 ### Sampling YAML fields
 
@@ -93,12 +101,13 @@ The two `source_total` counts add to **1,000**. No tokenizer is needed when ever
 | `summary_path` | JSON summary path; default `sampling_summary.json` beside the YAML file |
 | `log_path` | Append-only progress log path; default `sampling.log` beside the YAML file |
 | `log_interval_seconds` | Heartbeat interval for progress in both scans; positive number, default `30` |
-| `tokenizer` | Hugging Face tokenizer ID or local directory; required when any context bound is active |
+| `tokenizer` | Hugging Face tokenizer ID or local directory; required for context filtering or the sampled context-length chart |
 | `mode` | `percentage` or `absolute` |
 | `total_samples` | Required positive integer in both modes; the output always has exactly this many rows or the run fails |
 | `seed` | Integer random seed for repeatable sampling; default `42` |
 | `global_workers` | Maximum source entries processed simultaneously; default `1`; override with CLI `--global-workers N` |
 | `micro_workers` | Processing lanes for each active source; default `1`; override with CLI `--micro-workers N` |
+| `resume` | `true` to skip each existing output whose total and thinking split match the requested targets; default `false`; CLI `--resume` enables it |
 | `sources` | List of source entries; each entry has its own input and output path |
 | `sources[].input_path` | One JSONL file or a recursive glob matching several JSONL files |
 | `sources[].output_path` | One concrete `.jsonl` file for all sampled rows from that source entry |
@@ -108,11 +117,15 @@ The two `source_total` counts add to **1,000**. No tokenizer is needed when ever
 | `sources[].min_context_length` | Inclusive minimum tokens after the chat template; `-1` disables the minimum; default `-1` |
 | `sources[].max_context_length` | Inclusive maximum tokens after the chat template; `-1` disables the maximum; default `-1` |
 
-A sample is thinking when any message has nonempty `reasoning_content` or contains `</think>` in `content`. The sampler checks each row's `messages` and optional `tools` fields. When a context bound is active, it uses `tokenizer.apply_chat_template(..., tokenize=True)` and passes the `tools` definitions; a tokenizer without a working chat template causes an error. Filtering happens before quotas are filled. If too few rows survive for any source and thinking category, the run fails before creating output files. The tool scans input twice: first to count eligible rows, then to write the selected rows. Both scans can run multiple source entries at once; each active source processes its own file chunks in parallel. With `global_workers: 2` and `micro_workers: 4`, up to eight processing lanes run at once. If there are fewer than two source entries, fewer lanes are active. Each process using context filters loads its own tokenizer, so choose counts that fit available memory. Output stays in source order and is repeatable for the same seed, regardless of worker counts.
+A sample is thinking when any message has nonempty `reasoning_content` or contains `</think>` in `content`. The sampler checks each row's `messages` and optional `tools` fields. When a context bound is active, it uses `tokenizer.apply_chat_template(..., tokenize=True)` and passes the `tools` definitions; a tokenizer without a working chat template causes an error. Filtering happens before quotas are filled. If a source has fewer eligible rows in total than its `source_total` allocation, the run fails before creating output files. The tool scans input twice: first to count eligible rows, then to write the selected rows. Both scans can run multiple source entries at once; each active source processes its own file chunks in parallel. With `global_workers: 2` and `micro_workers: 4`, up to eight processing lanes run at once. If there are fewer than two source entries, fewer lanes are active. Each process using context filters loads its own tokenizer, so choose counts that fit available memory. Output stays in source order and is repeatable for the same seed, regardless of worker counts.
+
+If a source has enough eligible rows overall but cannot fill its requested `think`/`no_think` split, the sampler uses that source's natural ratio among eligible rows after context filtering. For example, if 2 of 10 eligible rows are thinking and the source needs 6 rows, a requested 50/50 split needs 3 thinking rows and cannot be met. The fallback selects 1 thinking and 5 non-thinking rows (the rounded 20/80 natural ratio). This fallback changes only that source's split; its total allocation stays at 6. The log records a warning, and the summary shows `requested_sample_counts`, actual `sampled` counts, and `ratio_fallback_used`. Because resume checks the **requested** split, an output produced with the natural-ratio fallback will be sampled again on a later resume run.
 
 When percentages produce fractional rows, the sampler first rounds source allocations, then rounds each source's thinking split. It uses the largest remainders at each step, so the requested `total_samples` and every source allocation remain exact. Ties follow source order; within a source, `no_think` receives a tied remainder first. The summary reports each source's requested `source_total`, allocated row count, and final thinking counts.
 
-For example, `input_path: '/datasets/legal/**/*.jsonl'` and `output_path: '/results/legal.jsonl'` combine selected rows from every matching input file into `/results/legal.jsonl`. Input files are read in sorted path order, and selected rows preserve that order. Each source entry needs a distinct output file; overlapping input patterns and outputs that overwrite any input are rejected. The tool replaces the configured output files and summary file. The summary records eligible and selected counts, the matched input files, and each source's output path.
+The summary also reports the **overall** `thinking` counts and percentages from the final sampled rows. With `tokenizer` configured, the sampler counts context tokens for those selected rows, reports their count, mean, median, 95th percentile, and maximum in `context_length`, and saves a bar histogram named `sampling_context_length.png` beside `summary_path`. This works even when both context filters are `-1`. Without a tokenizer, `context_length.status` is `not_configured` and no context-length PNG is created.
+
+For example, `input_path: '/datasets/legal/**/*.jsonl'` and `output_path: '/results/legal.jsonl'` combine selected rows from every matching input file into `/results/legal.jsonl`. Input files are read in sorted path order, and selected rows preserve that order. Each source entry needs a distinct output file; overlapping input patterns and outputs that overwrite any input are rejected. The tool replaces the configured output files unless they satisfy an enabled resume check; the summary file is updated on every run. The summary records eligible and selected counts, the matched input files, and each source's output path.
 
 ## Evaluate data
 

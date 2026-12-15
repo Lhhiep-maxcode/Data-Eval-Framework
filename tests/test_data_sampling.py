@@ -85,6 +85,13 @@ def test_percentage_sampling_filters_with_chat_template_and_explicit_outputs(tmp
                    for row in read_jsonl(first_output))
     assert summary_path.exists()
     assert summary["sources"][0]["output_path"] == str(first_output)
+    assert summary["thinking"] == {"think": 2, "no_think": 2,
+                                    "think_percentage": 50.0,
+                                    "no_think_percentage": 50.0}
+    assert summary["context_length"]["count"] == 4
+    plot_path = summary_path.parent / "sampling_context_length.png"
+    assert summary["context_length"]["plot_path"] == str(plot_path)
+    assert plot_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
 def test_absolute_sampling_without_length_filter_needs_no_tokenizer(tmp_path, monkeypatch):
@@ -105,6 +112,73 @@ def test_absolute_sampling_without_length_filter_needs_no_tokenizer(tmp_path, mo
     assert first_summary == second_summary
     assert len(read_jsonl(tmp_path / "out" / "one.jsonl")) == 3
     assert (tmp_path / "sampling.log").read_text(encoding="utf-8").count("Run completed") == 2
+    assert first_summary["thinking"]["think"] == 1
+    assert first_summary["thinking"]["no_think"] == 2
+    assert first_summary["context_length"]["status"] == "not_configured"
+    assert first_summary["context_length"]["plot_path"] is None
+    assert not (tmp_path / "sampling_context_length.png").exists()
+
+
+def test_resume_skips_matching_source_and_samples_remaining_source(tmp_path):
+    first = tmp_path / "data" / "first.jsonl"
+    second = tmp_path / "data" / "second.jsonl"
+    output_first = tmp_path / "out" / "first.jsonl"
+    output_second = tmp_path / "out" / "second.jsonl"
+    write_jsonl(first, [sample("original no think"), sample("original </think>")])
+    write_jsonl(second, [sample("second no think"), sample("second </think>")])
+    write_jsonl(output_first, [sample("kept no think"), sample("kept </think>")])
+    original = output_first.read_bytes()
+    # The input still matches the pattern, but reading it would fail.
+    first.write_text("invalid JSON\n", encoding="utf-8")
+    config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=4,
+                          resume=True, sources=[
+                              {"input_path": "data/first.jsonl", "output_path": "out/first.jsonl",
+                               "source_total": 2, "think": 50, "no_think": 50},
+                              {"input_path": "data/second.jsonl", "output_path": "out/second.jsonl",
+                               "source_total": 2, "think": 50, "no_think": 50},
+                          ])
+    summary = data_sampling.run(config)
+    assert output_first.read_bytes() == original
+    assert len(read_jsonl(output_second)) == 2
+    assert summary["resume"] is True
+    assert summary["resumed_sources"] == 1
+    assert [source["status"] for source in summary["sources"]] == ["resumed", "sampled"]
+    assert summary["sources"][0]["eligible"] is None
+    assert summary["thinking"]["think"] == 2
+    assert "Source 1 resumed" in (tmp_path / "sampling.log").read_text(encoding="utf-8")
+
+
+def test_resume_rebuilds_output_when_thinking_split_is_wrong(tmp_path):
+    source = tmp_path / "data" / "one.jsonl"
+    output = tmp_path / "out" / "one.jsonl"
+    write_jsonl(source, [sample("wanted no think"), sample("wanted </think>")])
+    write_jsonl(output, [sample("old one"), sample("old two")])
+    config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=2,
+                          sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
+                                    "source_total": 2, "think": 50, "no_think": 50}])
+    assert data_sampling.main([str(config), "--resume"]) == 0
+    assert read_jsonl(output) == [sample("wanted no think"), sample("wanted </think>")]
+    summary = json.loads((tmp_path / "sampling_summary.json").read_text(encoding="utf-8"))
+    assert summary["resumed_sources"] == 0
+    assert summary["sources"][0]["status"] == "sampled"
+
+
+def test_resume_rebuilds_malformed_output(tmp_path):
+    source = tmp_path / "data" / "one.jsonl"
+    output = tmp_path / "out" / "one.jsonl"
+    write_jsonl(source, [sample("wanted")])
+    output.parent.mkdir(parents=True)
+    output.write_text("broken JSON\n", encoding="utf-8")
+    config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=1,
+                          resume=True,
+                          sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
+                                    "source_total": 1, "think": 0, "no_think": 100}])
+    summary = data_sampling.run(config)
+    assert read_jsonl(output) == [sample("wanted")]
+    assert summary["resumed_sources"] == 0
+    assert "existing output is invalid" in (tmp_path / "sampling.log").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_cli_loads_local_tokenizer_and_applies_its_chat_template(tmp_path):
@@ -124,13 +198,17 @@ def test_cli_loads_local_tokenizer_and_applies_its_chat_template(tmp_path):
                           tokenizer="tokenizer", mode="absolute", total_samples=2,
                           sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
                                     "source_total": 2, "think": 50, "no_think": 50,
-                                    "min_context_length": 1, "max_context_length": -1}])
+                                    "min_context_length": -1, "max_context_length": -1}])
     assert data_sampling.main([str(config), "--global-workers", "1",
                                "--micro-workers", "2"]) == 0
     assert len(read_jsonl(tmp_path / "out" / "one.jsonl")) == 2
     summary = json.loads((tmp_path / "sampling_summary.json").read_text())
     assert summary["global_workers"] == 1
     assert summary["micro_workers"] == 2
+    assert summary["context_length"]["count"] == 2
+    assert (tmp_path / "sampling_context_length.png").read_bytes().startswith(
+        b"\x89PNG\r\n\x1a\n"
+    )
 
 
 def test_parallel_sampling_matches_sequential_across_chunks(tmp_path):
@@ -201,7 +279,7 @@ def test_global_workers_process_sources_concurrently(tmp_path, monkeypatch):
 @pytest.mark.parametrize("mode,source_total,think,no_think,total,expected", [
     ("percentage", 90, 50, 50, 5, "sum of source_total values must equal 100"),
     ("absolute", 4, 50, 50, 5, "sum of source_total values must equal 5"),
-    ("absolute", 3, 20, 80, 3, "eligible think rows"),
+    ("absolute", 4, 20, 80, 4, "only 3 eligible rows"),
     ("absolute", 3, 40, 50, 3, "think and no_think must sum to 100"),
     ("absolute", 3, 101, -1, 3, "percentage between 0 and 100"),
 ])
@@ -238,6 +316,42 @@ def test_rounding_preserves_source_and_thinking_totals(tmp_path):
     ]
     assert len(read_jsonl(tmp_path / "out" / "a.jsonl")) == 3
     assert len(read_jsonl(tmp_path / "out" / "b.jsonl")) == 2
+    assert not any(source["ratio_fallback_used"] for source in summary["sources"])
+
+
+@pytest.mark.parametrize("mode,source_totals", [
+    ("absolute", (6, 6)),
+    ("percentage", (50, 50)),
+])
+def test_natural_ratio_fallback_only_for_unavailable_source(tmp_path, mode, source_totals):
+    first = tmp_path / "data" / "a.jsonl"
+    second = tmp_path / "data" / "b.jsonl"
+    write_jsonl(first, [sample(f"no {index}") for index in range(8)] +
+                [sample(f"think {index} </think>") for index in range(2)])
+    write_jsonl(second, [sample(f"no {index}") for index in range(3)] +
+                [sample(f"think {index} </think>") for index in range(3)])
+    config = write_config(tmp_path / "sampling.yaml", mode=mode, total_samples=12,
+                          sources=[
+                              {"input_path": "data/a.jsonl", "output_path": "out/a.jsonl",
+                               "source_total": source_totals[0], "think": 50, "no_think": 50},
+                              {"input_path": "data/b.jsonl", "output_path": "out/b.jsonl",
+                               "source_total": source_totals[1], "think": 50, "no_think": 50},
+                          ])
+    summary = data_sampling.run(config)
+    a, b = summary["sources"]
+    assert a["requested_sample_counts"] == {"no_think": 3, "think": 3}
+    assert a["sampled"] == {"no_think": 5, "think": 1}
+    assert a["ratio_fallback_used"] is True
+    assert b["sampled"] == {"no_think": 3, "think": 3}
+    assert b["ratio_fallback_used"] is False
+    assert summary["thinking"]["think"] == 4
+    assert summary["thinking"]["no_think"] == 8
+    assert summary["thinking"]["think_percentage"] == pytest.approx(100 / 3)
+    assert len(read_jsonl(tmp_path / "out" / "a.jsonl")) == 6
+    assert len(read_jsonl(tmp_path / "out" / "b.jsonl")) == 6
+    assert "natural-ratio fallback=1 think/5 no_think" in (
+        tmp_path / "sampling.log"
+    ).read_text(encoding="utf-8")
 
 
 def test_overlapping_source_patterns_are_rejected(tmp_path):
@@ -299,12 +413,12 @@ def test_sources_cannot_share_an_output_path(tmp_path):
 def test_sampling_error_is_written_to_log(tmp_path):
     source = tmp_path / "data" / "one.jsonl"
     write_jsonl(source, [sample("no reasoning")])
-    config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=1,
+    config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=2,
                           sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
-                                    "source_total": 1, "think": 100, "no_think": 0}])
-    with pytest.raises(ValueError, match="eligible think rows"):
+                                    "source_total": 2, "think": 100, "no_think": 0}])
+    with pytest.raises(ValueError, match="only 1 eligible row"):
         data_sampling.run(config)
     log = (tmp_path / "sampling.log").read_text(encoding="utf-8")
     assert "Run failed" in log
-    assert "quota requires 1" in log
+    assert "source_total requires 2" in log
     assert not (tmp_path / "out").exists()
