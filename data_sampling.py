@@ -266,9 +266,8 @@ def input_chunks(source_index, source, stage, chunk_size=64):
 
 def process_chunk(task):
     stage, source_index, source_file, minimum, maximum, chunk = task
-    counts = {"no_think": 0, "think": 0}
+    counts = {"no_think": 0, "think": 0, "chat_template_errors": 0}
     rows = []
-    template_errors = 0
     for line_number, line in chunk:
         try:
             result = row_bucket(source_file, line_number, line, minimum, maximum,
@@ -276,7 +275,7 @@ def process_chunk(task):
         except ChatTemplateError:
             if stage == "lengths":
                 raise
-            template_errors += 1
+            counts["chat_template_errors"] += 1
             continue
         if result is not None:
             bucket, length = result
@@ -286,8 +285,7 @@ def process_chunk(task):
                 rows.append(length)
             else:
                 rows.append((line, bucket))
-    return (source_index, source_file, len(chunk),
-            counts if stage == "count" else rows, template_errors)
+    return source_index, source_file, len(chunk), counts if stage == "count" else rows
 
 
 def mapped_chunks(source_index, source, stage, micro_workers, tokenizer_name):
@@ -365,13 +363,13 @@ def count_source(source_index, source, micro_workers, tokenizer_name, progress, 
     counts = {bucket: 0 for bucket in BUCKETS}
     line_count = 0
     template_errors = 0
-    for _, _, processed, bucket_counts, chunk_errors in mapped_chunks(
+    for _, _, processed, bucket_counts in mapped_chunks(
         source_index, source, "count", micro_workers, tokenizer_name
     ):
         for bucket in BUCKETS:
             counts[bucket] += bucket_counts[bucket]
         line_count += processed
-        template_errors += chunk_errors
+        template_errors += bucket_counts["chat_template_errors"]
         progress.update(processed)
     logger.info("Source %d counting finished: %d rows, %d think, %d no_think eligible, "
                 "%d skipped due to chat template errors", source_index + 1, line_count,
@@ -385,7 +383,7 @@ def sample_source(source_index, source, micro_workers, tokenizer_name, selected,
     seen = {bucket: 0 for bucket in BUCKETS}
     written = {bucket: 0 for bucket in BUCKETS}
     with source["output_path"].open("a", encoding="utf-8") as handle:
-        for _, source_file, processed, eligible, _ in mapped_chunks(
+        for _, source_file, processed, eligible in mapped_chunks(
             source_index, source, "sample", micro_workers, tokenizer_name
         ):
             for line, bucket in eligible:
@@ -405,7 +403,7 @@ def count_sampled_lengths(source_index, source, micro_workers, tokenizer_name, p
     output_source = {"files": [source["output_path"]], "min_context_length": -1,
                      "max_context_length": -1}
     lengths = []
-    for _, _, processed, chunk_lengths, _ in mapped_chunks(
+    for _, _, processed, chunk_lengths in mapped_chunks(
         source_index, output_source, "lengths", micro_workers, tokenizer_name
     ):
         lengths.extend(chunk_lengths)
