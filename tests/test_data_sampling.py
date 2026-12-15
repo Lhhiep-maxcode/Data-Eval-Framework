@@ -94,6 +94,42 @@ def test_percentage_sampling_filters_with_chat_template_and_explicit_outputs(tmp
     assert plot_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
+def test_chat_template_failure_excludes_row_from_sampling_with_micro_workers(tmp_path):
+    from transformers import BertTokenizerFast
+
+    source = tmp_path / "data" / "one.jsonl"
+    output = tmp_path / "out" / "one.jsonl"
+    good_rows = [sample("good no think"), sample("good </think>")]
+    write_jsonl(source, [good_rows[0], sample("bad tools"), good_rows[1]])
+    vocabulary = tmp_path / "vocab.txt"
+    vocabulary.write_text("\n".join([
+        "[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "good", "bad", "tools"
+    ]), encoding="utf-8")
+    tokenizer = BertTokenizerFast(vocab_file=str(vocabulary))
+    tokenizer.chat_template = (
+        "{% for message in messages %}"
+        "{% if message['content'] == 'bad tools' %}"
+        "{{ raise_exception('bad tools') }}"
+        "{% else %}{{ message['content'] }}{% endif %}"
+        "{% endfor %}"
+    )
+    tokenizer_dir = tmp_path / "tokenizer"
+    tokenizer.save_pretrained(str(tokenizer_dir))
+    config = write_config(tmp_path / "sampling.yaml", tokenizer="tokenizer",
+                          mode="absolute", total_samples=2,
+                          micro_workers=2,
+                          sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
+                                    "source_total": 2, "think": 50, "no_think": 50,
+                                    "max_context_length": 100}])
+    summary = data_sampling.run(config)
+    assert read_jsonl(output) == good_rows
+    assert summary["sources"][0]["eligible"] == {"no_think": 1, "think": 1}
+    assert summary["sources"][0]["chat_template_errors"] == 1
+    assert "1 skipped due to chat template errors" in (tmp_path / "sampling.log").read_text(
+        encoding="utf-8"
+    )
+
+
 def test_absolute_sampling_without_length_filter_needs_no_tokenizer(tmp_path, monkeypatch):
     source = tmp_path / "data" / "one.jsonl"
     write_jsonl(source, [sample("first"), sample("second"), sample("third </think>"),

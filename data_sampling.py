@@ -23,6 +23,10 @@ from evaluate import classify_thinking, describe, save_histogram
 BUCKETS = ("no_think", "think")
 
 
+class ChatTemplateError(ValueError):
+    """The tokenizer could not render one conversation."""
+
+
 def positive_integer(value, name):
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be a positive integer")
@@ -197,7 +201,9 @@ def token_length(tokenizer, messages, tools, source_file, line_number):
             raise ValueError("chat template returned text instead of token IDs")
         return len(tokens)
     except Exception as exc:
-        raise ValueError(f"{source_file} line {line_number}: chat template failed: {exc}") from exc
+        raise ChatTemplateError(
+            f"{source_file} line {line_number}: chat template failed: {exc}"
+        ) from exc
 
 
 _WORKER_STATE = threading.local()
@@ -262,9 +268,16 @@ def process_chunk(task):
     stage, source_index, source_file, minimum, maximum, chunk = task
     counts = {"no_think": 0, "think": 0}
     rows = []
+    template_errors = 0
     for line_number, line in chunk:
-        result = row_bucket(source_file, line_number, line, minimum, maximum,
-                            stage == "lengths")
+        try:
+            result = row_bucket(source_file, line_number, line, minimum, maximum,
+                                stage == "lengths")
+        except ChatTemplateError:
+            if stage == "lengths":
+                raise
+            template_errors += 1
+            continue
         if result is not None:
             bucket, length = result
             if stage == "count":
@@ -273,7 +286,8 @@ def process_chunk(task):
                 rows.append(length)
             else:
                 rows.append((line, bucket))
-    return source_index, source_file, len(chunk), counts if stage == "count" else rows
+    return (source_index, source_file, len(chunk),
+            counts if stage == "count" else rows, template_errors)
 
 
 def mapped_chunks(source_index, source, stage, micro_workers, tokenizer_name):
@@ -350,16 +364,19 @@ def count_source(source_index, source, micro_workers, tokenizer_name, progress, 
                 source["input_path"], len(source["files"]))
     counts = {bucket: 0 for bucket in BUCKETS}
     line_count = 0
-    for _, _, processed, bucket_counts in mapped_chunks(
+    template_errors = 0
+    for _, _, processed, bucket_counts, chunk_errors in mapped_chunks(
         source_index, source, "count", micro_workers, tokenizer_name
     ):
         for bucket in BUCKETS:
             counts[bucket] += bucket_counts[bucket]
         line_count += processed
+        template_errors += chunk_errors
         progress.update(processed)
-    logger.info("Source %d counting finished: %d rows, %d think, %d no_think eligible",
-                source_index + 1, line_count, counts["think"], counts["no_think"])
-    return counts, line_count
+    logger.info("Source %d counting finished: %d rows, %d think, %d no_think eligible, "
+                "%d skipped due to chat template errors", source_index + 1, line_count,
+                counts["think"], counts["no_think"], template_errors)
+    return counts, line_count, template_errors
 
 
 def sample_source(source_index, source, micro_workers, tokenizer_name, selected, progress, logger):
@@ -368,7 +385,7 @@ def sample_source(source_index, source, micro_workers, tokenizer_name, selected,
     seen = {bucket: 0 for bucket in BUCKETS}
     written = {bucket: 0 for bucket in BUCKETS}
     with source["output_path"].open("a", encoding="utf-8") as handle:
-        for _, source_file, processed, eligible in mapped_chunks(
+        for _, source_file, processed, eligible, _ in mapped_chunks(
             source_index, source, "sample", micro_workers, tokenizer_name
         ):
             for line, bucket in eligible:
@@ -388,7 +405,7 @@ def count_sampled_lengths(source_index, source, micro_workers, tokenizer_name, p
     output_source = {"files": [source["output_path"]], "min_context_length": -1,
                      "max_context_length": -1}
     lengths = []
-    for _, _, processed, chunk_lengths in mapped_chunks(
+    for _, _, processed, chunk_lengths, _ in mapped_chunks(
         source_index, output_source, "lengths", micro_workers, tokenizer_name
     ):
         lengths.extend(chunk_lengths)
@@ -472,6 +489,7 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
         raise ValueError(f"context plot path is not a file: {plot_path}")
 
     counts = {(index, bucket): 0 for index in range(len(config["sources"])) for bucket in BUCKETS}
+    template_errors = [None] * len(config["sources"])
     line_count = 0
     with ThreadPoolExecutor(max_workers=active_sources) as executor:
         resumed = set()
@@ -518,10 +536,11 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                                                tokenizer_name, progress, logger))
                        for index, source in pending]
             for index, future in futures:
-                bucket_counts, processed = future.result()
+                bucket_counts, processed, skipped = future.result()
                 for bucket in BUCKETS:
                     counts[(index, bucket)] += bucket_counts[bucket]
                 line_count += processed
+                template_errors[index] = skipped
 
         targets = requested_targets.copy()
         ratio_fallback_used = [False] * len(config["sources"])
@@ -632,6 +651,7 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                                          for bucket in BUCKETS},
              "status": "resumed" if index in resumed else "sampled",
              "ratio_fallback_used": ratio_fallback_used[index],
+             "chat_template_errors": template_errors[index],
              "eligible": (None if index in resumed else
                           {bucket: counts[(index, bucket)] for bucket in BUCKETS}),
              "sampled": {bucket: written[(index, bucket)] for bucket in BUCKETS},
