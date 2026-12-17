@@ -1,8 +1,9 @@
 # Data utilities
 
-This repository has two JSONL tools:
+This repository has three JSONL tools:
 
 - `data_sampling.py` samples OpenAI-format conversations from multiple sources using a YAML plan.
+- `data_excluding.py` writes the original rows left after removing sampled rows.
 - `evaluate.py` measures dataset quality with local checks and optional vLLM calls.
 
 ## Install
@@ -13,18 +14,18 @@ python -m pip install -r requirements.txt
 
 ## Sample data
 
-Edit [sampling.yaml](sampling.yaml), then run:
+Edit [config/sampling.yaml](config/sampling.yaml), then run:
 
 ```bash
-python data_sampling.py sampling.yaml --global-workers 2 --micro-workers 4
+python data_sampling.py config/sampling.yaml --global-workers 2 --micro-workers 4
 ```
 
-The config argument defaults to `sampling.yaml`. Set `global_workers` and `micro_workers` in the YAML file, or override them with the two CLI flags. Relative paths in the YAML file are resolved from the YAML file's directory. The command prints the persistent log path when sampling begins.
+The example config is `config/sampling.yaml`. The script's config argument defaults to `sampling.yaml` when omitted. Set `global_workers` and `micro_workers` in the YAML file, or override them with the two CLI flags. Relative paths in the YAML file are resolved from the YAML file's directory. The command prints the persistent log path when sampling begins.
 
 To continue a run, set `resume: true` in the YAML file or pass `--resume` on the command line:
 
 ```bash
-python data_sampling.py sampling.yaml --resume
+python data_sampling.py config/sampling.yaml --resume
 ```
 
 The sampler checks each existing output JSONL file. If its valid row count matches the source's allocated total **and** its `think`/`no_think` counts match the requested split after rounding, that source is skipped without scanning its input or rewriting its output. Missing, malformed, or mismatched outputs are sampled again. The check reads existing outputs, but does not load a tokenizer. The progress bar and log show the resume check; the summary records `resumed_sources` and each source's `status` (`resumed` or `sampled`). For a resumed source, `eligible` is `null` because its input was not scanned. Context lengths and the PNG chart are still computed from all final output files when `tokenizer` is configured.
@@ -126,6 +127,22 @@ When percentages produce fractional rows, the sampler first rounds source alloca
 The summary also reports the **overall** `thinking` counts and percentages from the final sampled rows. With `tokenizer` configured, the sampler counts context tokens for those selected rows, reports their count, mean, median, 95th percentile, and maximum in `context_length`, and saves a bar histogram named `sampling_context_length.png` beside `summary_path`. This works even when both context filters are `-1`. Without a tokenizer, `context_length.status` is `not_configured` and no context-length PNG is created.
 
 For example, `input_path: '/datasets/legal/**/*.jsonl'` and `output_path: '/results/legal.jsonl'` combine selected rows from every matching input file into `/results/legal.jsonl`. Input files are read in sorted path order, and selected rows preserve that order. Each source entry needs a distinct output file; overlapping input patterns and outputs that overwrite any input are rejected. The tool replaces the configured output files unless they satisfy an enabled resume check; the summary file is updated on every run. The summary records eligible and selected counts, the matched input files, and each source's output path.
+
+## Exclude sampled data
+
+Use quoted globs to match all original and sampled JSONL files. The output is one JSONL file containing the remaining original rows in their original file and row order:
+
+```bash
+python data_excluding.py \
+  --original '/datasets/original/**/*.jsonl' \
+  --sampled '/datasets/sampled/**/*.jsonl' \
+  --output /datasets/remaining.jsonl \
+  --workers 8
+```
+
+By default, each sampled copy removes one matching original copy. Add `--remove-all-matches` to remove every original copy of a sampled row. Matching compares the exact row text, ignoring only the final newline. This matches output written by `data_sampling.py`; rows serialized with different JSON whitespace or key order do not match. Empty lines are ignored.
+
+The command uses worker processes to partition files and subtract matches while keeping memory bounded. Temporary hash indexes are written beside the output file and removed when the command finishes. Allow roughly 32 bytes per sampled row plus 48 bytes per original and remaining row for these indexes. The output is replaced only after processing succeeds. The summary is saved beside the output as `remaining.summary.json` by default, or at `--summary PATH`. It reports original, sampled, removed, remaining, and unmatched sampled row counts. Progress bars show each stage.
 
 ## Evaluate data
 
