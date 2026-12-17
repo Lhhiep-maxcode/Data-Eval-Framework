@@ -130,19 +130,19 @@ For example, `input_path: '/datasets/legal/**/*.jsonl'` and `output_path: '/resu
 
 ## Exclude sampled data
 
-Use quoted globs to match all original and sampled JSONL files. The output is one JSONL file containing the remaining original rows in their original file and row order:
+Use quoted globs to match all original and sampled JSONL files. Pass an output directory; the command recreates each original file's path relative to the fixed prefix before the first wildcard in `--original`:
 
 ```bash
 python data_excluding.py \
   --original '/datasets/original/**/*.jsonl' \
   --sampled '/datasets/sampled/**/*.jsonl' \
-  --output /datasets/remaining.jsonl \
+  --output-dir /datasets/remaining \
   --workers 8
 ```
 
-By default, each sampled copy removes one matching original copy. Add `--remove-all-matches` to remove every original copy of a sampled row. Matching compares the exact row text, ignoring only the final newline. This matches output written by `data_sampling.py`; rows serialized with different JSON whitespace or key order do not match. Empty lines are ignored.
+For example, `/datasets/original/team/a.jsonl` becomes `/datasets/remaining/team/a.jsonl`. An original file with no remaining rows becomes an empty JSONL file. For a literal original file path, its parent directory is the root. By default, each sampled copy removes one matching original copy. Add `--remove-all-matches` to remove every original copy of a sampled row. Matching compares the exact row text, ignoring only the final newline. This matches output written by `data_sampling.py`; rows serialized with different JSON whitespace or key order do not match. Empty lines are ignored.
 
-The command uses worker processes to partition files and subtract matches while keeping memory bounded. Temporary hash indexes are written beside the output file and removed when the command finishes. Allow roughly 32 bytes per sampled row plus 48 bytes per original and remaining row for these indexes. The output is replaced only after processing succeeds. The summary is saved beside the output as `remaining.summary.json` by default, or at `--summary PATH`. It reports original, sampled, removed, remaining, and unmatched sampled row counts. Progress bars show each stage.
+The command uses worker processes to partition files and subtract matches while keeping memory bounded. Temporary hash indexes are written beside the output directory and removed when the command finishes. Allow roughly 32 bytes per sampled row plus 48 bytes per original and remaining row for these indexes. Output files are written after processing succeeds. Existing corresponding files are replaced; unrelated JSONL files in the output directory cause an error. The summary is saved beside the output directory as `remaining.summary.json` by default, or at `--summary PATH`. It reports original, sampled, removed, remaining, and unmatched sampled row counts. Progress bars show each stage.
 
 ## Evaluate data
 
