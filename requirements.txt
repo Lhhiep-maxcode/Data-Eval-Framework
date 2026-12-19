@@ -1,4 +1,5 @@
 matplotlib>=3.7
+numpy>=1.24
 PyYAML>=6.0
 requests>=2.31
 rapidfuzz>=3.10

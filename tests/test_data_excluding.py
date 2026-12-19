@@ -22,10 +22,12 @@ def test_excludes_one_copy_per_sampled_row_across_globs_and_preserves_order(tmp_
     write_lines(tmp_path / "sampled" / "a.jsonl", ["DUP", "B"])
     write_lines(tmp_path / "sampled" / "nested" / "b.jsonl", ["DUP", "MISSING"])
     output = tmp_path / "remaining"
+    scratch = tmp_path / "scratch"
 
     summary = data_excluding.run(str(tmp_path / "original" / "**" / "*.jsonl"),
                                  str(tmp_path / "sampled" / "**" / "*.jsonl"),
-                                 output, workers=2)
+                                 output, workers=2, log_interval_seconds=0.001,
+                                 temp_dir=scratch)
 
     assert read_values(output / "a.jsonl") == ["A"]
     assert read_values(output / "nested" / "b.jsonl") == ["C", "DUP", "D"]
@@ -34,10 +36,17 @@ def test_excludes_one_copy_per_sampled_row_across_globs_and_preserves_order(tmp_
     assert summary["removed_rows"] == 3
     assert summary["remaining_rows"] == 4
     assert summary["unmatched_sampled_rows"] == 1
+    assert summary["temp_dir"] == str(scratch)
+    assert list(scratch.iterdir()) == []
     assert json.loads((tmp_path / "remaining.summary.json").read_text()) == summary
+    assert summary["log_path"] == str(tmp_path / "remaining.log")
+    log = (tmp_path / "remaining.log").read_text(encoding="utf-8")
+    assert "Indexing sampled data progress" in log
+    assert "Excluding sampled rows finished" in log
+    assert "Run completed" in log
     rerun = data_excluding.run(str(tmp_path / "original" / "**" / "*.jsonl"),
                                str(tmp_path / "sampled" / "**" / "*.jsonl"),
-                               output, workers=2)
+                               output, workers=2, temp_dir=scratch)
     assert rerun == summary
     assert read_values(output / "nested" / "b.jsonl") == ["C", "DUP", "D"]
 
@@ -96,3 +105,19 @@ def test_empty_remaining_file_keeps_original_structure(tmp_path):
     assert (output / "nested" / "all_sampled.jsonl").read_bytes() == b""
     assert summary["output_files"] == 1
     assert summary["remaining_rows"] == 0
+
+
+def test_kept_byte_ranges_preserve_blank_lines(tmp_path):
+    original = tmp_path / "original.jsonl"
+    sampled = tmp_path / "sampled.jsonl"
+    original.write_bytes(b'{"value":"keep"}\n\n{"value":"drop"}\n')
+    sampled.write_bytes(b'{"value":"drop"}\n')
+
+    summary = data_excluding.run(str(original), str(sampled),
+                                 tmp_path / "remaining", workers=2)
+
+    assert (tmp_path / "remaining" / "original.jsonl").read_bytes() == (
+        b'{"value":"keep"}\n\n'
+    )
+    assert summary["original_rows"] == 2
+    assert summary["remaining_rows"] == 1
