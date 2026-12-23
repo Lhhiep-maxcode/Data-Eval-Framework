@@ -501,3 +501,101 @@ def test_malformed_rows_are_skipped_while_other_sources_finish(tmp_path, monkeyp
     assert (tmp_path / "sampling_context_length.png").read_bytes().startswith(
         b"\x89PNG\r\n\x1a\n"
     )
+
+
+def test_gib_percentage_quota_uses_output_file_bytes(tmp_path):
+    first = tmp_path / "data" / "a.jsonl"
+    second = tmp_path / "data" / "b.jsonl"
+    rows = [sample(f"answer {index} " + "x" * 20, "reason" if index % 2 else None)
+            for index in range(20)]
+    write_jsonl(first, rows)
+    write_jsonl(second, rows)
+    config = write_config(tmp_path / "sampling.yaml", sampling_unit="gib",
+                          mode="percentage", total_gib=1000 / data_sampling.GIB,
+                          global_workers=2,
+                          sources=[
+                              {"input_path": "data/a.jsonl", "output_path": "out/a.jsonl",
+                               "source_total": 60, "think": 50, "no_think": 50},
+                              {"input_path": "data/b.jsonl", "output_path": "out/b.jsonl",
+                               "source_total": 40, "think": 50, "no_think": 50},
+                          ])
+    summary = data_sampling.run(config)
+    outputs = [tmp_path / "out" / "a.jsonl", tmp_path / "out" / "b.jsonl"]
+    assert summary["sampling_unit"] == "gib"
+    assert summary["target_bytes"] == 1000
+    assert [source["source_target_bytes"] for source in summary["sources"]] == [600, 400]
+    assert summary["sampled_bytes"] == sum(path.stat().st_size for path in outputs)
+    assert summary["thinking"]["think_bytes"] + summary["thinking"]["no_think_bytes"] == summary["sampled_bytes"]
+    assert summary["sampled_total"] == sum(len(read_jsonl(path)) for path in outputs)
+
+
+def test_gib_short_source_writes_every_eligible_row_and_resumes(tmp_path):
+    source = tmp_path / "data" / "one.jsonl"
+    output = tmp_path / "out" / "one.jsonl"
+    rows = [sample("short answer"), sample("reasoned answer", reasoning="why")]
+    write_jsonl(source, rows)
+    row_bytes = sum(len((json.dumps(row) + "\n").encode("utf-8")) for row in rows)
+    target = row_bytes + 100
+    config = write_config(tmp_path / "sampling.yaml", sampling_unit="gib",
+                          mode="absolute", total_gib=target / data_sampling.GIB,
+                          resume=True,
+                          sources=[{"input_path": "data/one.jsonl",
+                                    "output_path": "out/one.jsonl",
+                                    "source_total": target / data_sampling.GIB,
+                                    "think": 0, "no_think": 100}])
+    first = data_sampling.run(config)
+    assert read_jsonl(output) == rows
+    assert first["insufficient_sources"] == 1
+    assert first["sampled_bytes"] == row_bytes
+    assert first["shortfall_bytes"] == 100
+    assert first["sources"][0]["insufficient_source"] is True
+    assert first["sources"][0]["ratio_fallback_used"] is True
+    assert (tmp_path / "out" / "one.jsonl.sampling.json").is_file()
+    second = data_sampling.run(config)
+    assert second["resumed_sources"] == 1
+    assert second["sources"][0]["status"] == "resumed"
+    assert second["sampled_bytes"] == row_bytes
+
+
+def test_gib_can_include_one_row_over_target_when_closer(tmp_path):
+    source = tmp_path / "data" / "one.jsonl"
+    output = tmp_path / "out" / "one.jsonl"
+    row = sample("a" * 40)
+    write_jsonl(source, [row])
+    row_bytes = len((json.dumps(row) + "\n").encode("utf-8"))
+    target = row_bytes - 10
+    config = write_config(tmp_path / "sampling.yaml", sampling_unit="gib",
+                          mode="absolute", total_gib=target / data_sampling.GIB,
+                          sources=[{"input_path": "data/one.jsonl",
+                                    "output_path": "out/one.jsonl",
+                                    "source_total": target / data_sampling.GIB,
+                                    "think": 0, "no_think": 100}])
+    summary = data_sampling.run(config)
+    assert read_jsonl(output) == [row]
+    assert summary["sampled_bytes"] == row_bytes
+    assert summary["excess_bytes"] == 10
+    assert data_sampling.main([str(config)]) == 0
+
+
+def test_gib_mode_still_writes_context_length_png(tmp_path, monkeypatch):
+    source = tmp_path / "data" / "one.jsonl"
+    write_jsonl(source, [sample("hello"), sample("answer </think>")])
+
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return [1] * (len(messages[-1]["content"].split()) + 2)
+
+    monkeypatch.setattr(data_sampling.AutoTokenizer, "from_pretrained",
+                        lambda name: FakeTokenizer())
+    config = write_config(tmp_path / "sampling.yaml", sampling_unit="gib",
+                          mode="percentage", total_gib=1000 / data_sampling.GIB,
+                          tokenizer="fake-tokenizer",
+                          sources=[{"input_path": "data/one.jsonl",
+                                    "output_path": "out/one.jsonl",
+                                    "source_total": 100, "think": 50, "no_think": 50}])
+    summary = data_sampling.run(config)
+    assert summary["context_length"]["count"] == 2
+    assert summary["sources"][0]["ratio_fallback_used"] is True
+    assert (tmp_path / "sampling_context_length.png").read_bytes().startswith(
+        b"\x89PNG\r\n\x1a\n"
+    )

@@ -28,7 +28,7 @@ To continue a run, set `resume: true` in the YAML file or pass `--resume` on the
 python data_sampling.py config/sampling.yaml --resume
 ```
 
-The sampler checks each existing output JSONL file. If its valid row count matches the source's allocated total **and** its `think`/`no_think` counts match the requested split after rounding, that source is skipped without scanning its input or rewriting its output. Missing, malformed, or mismatched outputs are sampled again. The check reads existing outputs, but does not load a tokenizer. The progress bar and log show the resume check; the summary records `resumed_sources` and each source's `status` (`resumed` or `sampled`). For a resumed source, `eligible` is `null` because its input was not scanned. Context lengths and the PNG chart are still computed from all final output files when `tokenizer` is configured.
+In sample-count mode, the sampler checks whether each existing output has the requested row count and `think`/`no_think` split. In GiB mode, it checks a checkpoint beside each completed output (`output.jsonl.sampling.json`) and verifies the output's row counts and byte sizes. The checkpoint also records any natural-ratio fallback or source shortfall. Matching sources are skipped without scanning their inputs. Missing or mismatched outputs are sampled again. The progress bar and log show the resume check; the summary records `resumed_sources` and each source's `status`. For a resumed source, `eligible` is `null` because its input was not scanned. Context lengths and the PNG chart are still computed from all final output files when `tokenizer` is configured.
 
 The sampler appends timestamped progress to `log_path`, including each source's start and finish, eligible and selected counts, periodic processed-row totals, and errors. The `tqdm` bars remain visible in the terminal. To watch the log while the sampler runs, use `tail -f sampled_data/sampling.log` in Bash or `Get-Content sampled_data/sampling.log -Wait` in PowerShell.
 
@@ -95,6 +95,32 @@ sources:
 
 The two `source_total` counts add to **1,000**. No tokenizer is needed when every context bound is `-1`, but a tokenizer is needed to produce the context-length chart.
 
+### Sample by output size in GiB
+
+Set `sampling_unit: gib` and use `total_gib` instead of `total_samples`. Size means the actual UTF-8 JSONL output file size, including each row's newline. In `percentage` mode, `source_total` is a percentage of `total_gib`:
+
+```yaml
+sampling_unit: gib
+mode: percentage
+total_gib: 10
+resume: true
+sources:
+  - input_path: '/datasets/source_a/**/*.jsonl'
+    output_path: /samples/source_a.jsonl
+    source_total: 60
+    no_think: 70
+    think: 30
+  - input_path: '/datasets/source_b/**/*.jsonl'
+    output_path: /samples/source_b.jsonl
+    source_total: 40
+    no_think: 50
+    think: 50
+```
+
+This requests about 6 GiB from source A and 4 GiB from source B. Within source A, 70% of the requested *bytes* are non-thinking. In `absolute` mode, `source_total` is a GiB amount, and all source amounts must add to `total_gib`. For example, change `mode` to `absolute` and use `source_total: 6` and `source_total: 4` above. Decimal GiB values such as `0.5` are accepted; write numbers without thousands separators.
+
+Whole JSONL rows are kept. A row may cross a byte target when including it gets closer to that target, so an output can be slightly larger than requested. If a source has fewer eligible bytes than its quota, the sampler writes *all* its eligible rows and reports the shortfall; it does not transfer that quota to another source. The summary includes `target_bytes`, `sampled_bytes`, `shortfall_bytes`, `excess_bytes`, and per-source byte figures. In GiB mode, the overall thinking percentages are based on output bytes; the summary also includes row counts. GiB resume uses one small `.sampling.json` file beside each output JSONL file.
+
 ### Sampling YAML fields
 
 | Field | Meaning |
@@ -104,17 +130,19 @@ The two `source_total` counts add to **1,000**. No tokenizer is needed when ever
 | `log_interval_seconds` | Heartbeat interval for progress in both scans; positive number, default `30` |
 | `tokenizer` | Hugging Face tokenizer ID or local directory; required for context filtering or the sampled context-length chart |
 | `mode` | `percentage` or `absolute` |
-| `total_samples` | Required positive integer in both modes; requested output size. If a source has too few eligible rows, its quota becomes a reported shortfall |
+| `sampling_unit` | `samples` (default) for row-count quotas or `gib` for output-file-size quotas |
+| `total_samples` | Required positive integer when `sampling_unit: samples`; omit in GiB mode |
+| `total_gib` | Required positive GiB amount when `sampling_unit: gib`; omit in sample-count mode |
 | `seed` | Integer random seed for repeatable sampling; default `42` |
 | `global_workers` | Maximum source entries processed simultaneously; default `1`; override with CLI `--global-workers N` |
 | `micro_workers` | Processing lanes for each active source; default `1`; override with CLI `--micro-workers N` |
-| `resume` | `true` to skip each existing output whose total and thinking split match the requested targets; default `false`; CLI `--resume` enables it |
+| `resume` | `true` to reuse matching completed outputs; default `false`; CLI `--resume` enables it. GiB mode uses a checkpoint beside each output |
 | `sources` | List of source entries; each entry has its own input and output path |
 | `sources[].input_path` | One JSONL file or a recursive glob matching several JSONL files |
 | `sources[].output_path` | One concrete `.jsonl` file for all sampled rows from that source entry |
-| `sources[].source_total` | Required: source's percent of `total_samples` in percentage mode (all sources sum to 100), or source's row count in absolute mode (all sources sum to `total_samples`) |
-| `sources[].think` | Percentage of this source's allocated rows that should be thinking, from 0 to 100 |
-| `sources[].no_think` | Percentage of this source's allocated rows that should be non-thinking, from 0 to 100; together with `think`, must sum to 100 |
+| `sources[].source_total` | In percentage mode, the source's share of the total (all shares sum to 100). In absolute mode, its row count or GiB amount (all values sum to `total_samples` or `total_gib`) |
+| `sources[].think` | Percentage of this source's allocated rows or bytes that should be thinking, from 0 to 100 |
+| `sources[].no_think` | Percentage of this source's allocated rows or bytes that should be non-thinking, from 0 to 100; together with `think`, must sum to 100 |
 | `sources[].min_context_length` | Inclusive minimum tokens after the chat template; `-1` disables the minimum; default `-1` |
 | `sources[].max_context_length` | Inclusive maximum tokens after the chat template; `-1` disables the maximum; default `-1` |
 

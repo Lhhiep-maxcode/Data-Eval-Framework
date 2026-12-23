@@ -2,14 +2,15 @@
 
 import argparse
 import glob
+import hashlib
 import json
 import logging
 import math
 import random
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal, InvalidOperation
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from evaluate import classify_thinking, describe, save_histogram
 
 
 BUCKETS = ("no_think", "think")
+GIB = 1024 ** 3
 
 
 class InvalidSampleError(ValueError):
@@ -74,6 +76,18 @@ def parse_percentage(value, name):
     return percentage
 
 
+def parse_gib(value, name, positive=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a nonnegative GiB number")
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError(f"{name} must be a finite GiB number") from exc
+    if not amount.is_finite() or amount < 0 or (positive and amount == 0):
+        raise ValueError(f"{name} must be {'positive' if positive else 'nonnegative'} GiB number")
+    return amount
+
+
 def load_config(config_path):
     config_path = Path(config_path).resolve()
     with config_path.open("r", encoding="utf-8") as handle:
@@ -84,7 +98,23 @@ def load_config(config_path):
     mode = raw.get("mode")
     if mode not in ("percentage", "absolute"):
         raise ValueError("mode must be 'percentage' or 'absolute'")
-    total = positive_integer(raw.get("total_samples"), "total_samples")
+    sampling_unit = raw.get("sampling_unit", "samples")
+    if sampling_unit not in ("samples", "gib"):
+        raise ValueError("sampling_unit must be 'samples' or 'gib'")
+    if sampling_unit == "samples":
+        if "total_gib" in raw:
+            raise ValueError("total_gib is only valid when sampling_unit is 'gib'")
+        total = positive_integer(raw.get("total_samples"), "total_samples")
+        total_gib = None
+        total_bytes = None
+    else:
+        if "total_samples" in raw:
+            raise ValueError("use total_gib instead of total_samples when sampling_unit is 'gib'")
+        total_gib = parse_gib(raw.get("total_gib"), "total_gib", positive=True)
+        total_bytes = int((total_gib * GIB).to_integral_value(rounding=ROUND_HALF_UP))
+        if total_bytes < 1:
+            raise ValueError("total_gib is too small to produce one byte")
+        total = None
     if "output_dir" in raw or "root_paths" in raw:
         raise ValueError("output_dir and root_paths were replaced by sources[].output_path")
     summary_path = resolve_path(raw.get("summary_path", "sampling_summary.json"),
@@ -111,7 +141,7 @@ def load_config(config_path):
     sources = []
     all_files = set()
     output_paths = set()
-    source_total_sum = Decimal(0) if mode == "percentage" else 0
+    source_total_sum = Decimal(0) if mode == "percentage" or sampling_unit == "gib" else 0
     for source_index, item in enumerate(raw_sources):
         if not isinstance(item, dict):
             raise ValueError(f"sources[{source_index}] must be a mapping")
@@ -140,7 +170,9 @@ def load_config(config_path):
             raise ValueError(f"{total_name} is required")
         source_total = (parse_percentage(item["source_total"], total_name)
                         if mode == "percentage"
-                        else nonnegative_integer(item["source_total"], total_name))
+                        else (parse_gib(item["source_total"], total_name)
+                              if sampling_unit == "gib" else
+                              nonnegative_integer(item["source_total"], total_name)))
         source_total_sum += source_total
         quotas = {}
         for bucket in BUCKETS:
@@ -168,7 +200,8 @@ def load_config(config_path):
         raise ValueError(f"summary_path would overwrite a data file: {summary_path}")
     if log_path in all_files or log_path in output_paths or log_path in (summary_path, config_path):
         raise ValueError(f"log_path would overwrite a data or configuration file: {log_path}")
-    expected = Decimal(100) if mode == "percentage" else total
+    expected = (Decimal(100) if mode == "percentage" else
+                total_gib if sampling_unit == "gib" else total)
     if source_total_sum != expected:
         raise ValueError(f"sum of source_total values must equal {expected}, got {source_total_sum}")
     tokenizer_name = raw.get("tokenizer")
@@ -186,7 +219,9 @@ def load_config(config_path):
                          if tokenizer_name else None)
     if context_plot_path == log_path:
         raise ValueError(f"log_path would overwrite the context plot: {log_path}")
-    return {"mode": mode, "total_samples": total, "summary_path": summary_path,
+    return {"mode": mode, "sampling_unit": sampling_unit,
+            "total_samples": total, "total_gib": total_gib, "total_bytes": total_bytes,
+            "summary_path": summary_path,
             "log_path": log_path, "log_interval_seconds": float(log_interval),
             "tokenizer": tokenizer_name, "context_plot_path": context_plot_path,
             "seed": seed,
@@ -253,6 +288,10 @@ def row_bucket(source_file, line_number, line, minimum, maximum, measure_length=
     return bucket, length
 
 
+def output_row_bytes(line):
+    return len(line.encode("utf-8")) + (0 if line.endswith("\n") else 1)
+
+
 def input_chunks(source_index, source, stage, chunk_size=64):
     for source_file in source["files"]:
         chunk = []
@@ -273,7 +312,7 @@ def input_chunks(source_index, source, stage, chunk_size=64):
 def process_chunk(task):
     stage, source_index, source_file, minimum, maximum, chunk = task
     counts = {"no_think": 0, "think": 0, "chat_template_errors": 0,
-              "invalid_sample_errors": 0}
+              "invalid_sample_errors": 0, "no_think_bytes": 0, "think_bytes": 0}
     rows = []
     for line_number, line in chunk:
         try:
@@ -293,6 +332,7 @@ def process_chunk(task):
             bucket, length = result
             if stage == "count":
                 counts[bucket] += 1
+                counts[f"{bucket}_bytes"] += output_row_bytes(line)
             elif stage == "lengths":
                 rows.append(length)
             else:
@@ -373,6 +413,7 @@ def count_source(source_index, source, micro_workers, tokenizer_name, progress, 
     logger.info("Source %d counting started: %s (%d file(s))", source_index + 1,
                 source["input_path"], len(source["files"]))
     counts = {bucket: 0 for bucket in BUCKETS}
+    byte_counts = {bucket: 0 for bucket in BUCKETS}
     line_count = 0
     template_errors = 0
     invalid_errors = 0
@@ -381,6 +422,7 @@ def count_source(source_index, source, micro_workers, tokenizer_name, progress, 
     ):
         for bucket in BUCKETS:
             counts[bucket] += bucket_counts[bucket]
+            byte_counts[bucket] += bucket_counts[f"{bucket}_bytes"]
         line_count += processed
         template_errors += bucket_counts["chat_template_errors"]
         invalid_errors += bucket_counts["invalid_sample_errors"]
@@ -389,7 +431,7 @@ def count_source(source_index, source, micro_workers, tokenizer_name, progress, 
                 "%d skipped due to chat template errors, %d malformed rows skipped",
                 source_index + 1, line_count, counts["think"], counts["no_think"],
                 template_errors, invalid_errors)
-    return counts, line_count, template_errors, invalid_errors
+    return counts, byte_counts, line_count, template_errors, invalid_errors
 
 
 def sample_source(source_index, source, micro_workers, tokenizer_name, selected, progress, logger):
@@ -397,7 +439,8 @@ def sample_source(source_index, source, micro_workers, tokenizer_name, selected,
                 source["input_path"], source["output_path"])
     seen = {bucket: 0 for bucket in BUCKETS}
     written = {bucket: 0 for bucket in BUCKETS}
-    with source["output_path"].open("a", encoding="utf-8") as handle:
+    written_bytes = {bucket: 0 for bucket in BUCKETS}
+    with source["output_path"].open("a", encoding="utf-8", newline="") as handle:
         for _, source_file, processed, eligible in mapped_chunks(
             source_index, source, "sample", micro_workers, tokenizer_name
         ):
@@ -408,10 +451,48 @@ def sample_source(source_index, source, micro_workers, tokenizer_name, selected,
                 if chosen is None or position in chosen:
                     handle.write(line if line.endswith("\n") else line + "\n")
                     written[bucket] += 1
+                    written_bytes[bucket] += output_row_bytes(line)
             progress.update(processed)
     logger.info("Source %d sampling finished: %d think, %d no_think written to %s",
                 source_index + 1, written["think"], written["no_think"], source["output_path"])
-    return seen, written
+    return seen, written, written_bytes
+
+
+def sample_source_bytes(source_index, source, micro_workers, tokenizer_name,
+                        targets, available, seed, progress, logger):
+    logger.info("Source %d size sampling started: %s -> %s", source_index + 1,
+                source["input_path"], source["output_path"])
+    rng = random.Random(f"{seed}:{source_index}")
+    seen = {bucket: 0 for bucket in BUCKETS}
+    seen_bytes = {bucket: 0 for bucket in BUCKETS}
+    written = {bucket: 0 for bucket in BUCKETS}
+    written_bytes = {bucket: 0 for bucket in BUCKETS}
+    with source["output_path"].open("a", encoding="utf-8", newline="") as handle:
+        for _, _, processed, eligible in mapped_chunks(
+            source_index, source, "sample", micro_workers, tokenizer_name
+        ):
+            for line, bucket in eligible:
+                size = output_row_bytes(line)
+                seen[bucket] += 1
+                seen_bytes[bucket] += size
+                remaining = targets[bucket] - written_bytes[bucket]
+                available_left = available[bucket] - (seen_bytes[bucket] - size)
+                if remaining <= 0:
+                    continue
+                if size <= remaining:
+                    choose = (available_left - size < remaining or
+                              rng.random() < remaining / available_left)
+                else:
+                    choose = size - remaining < remaining
+                if choose:
+                    handle.write(line if line.endswith("\n") else line + "\n")
+                    written[bucket] += 1
+                    written_bytes[bucket] += size
+            progress.update(processed)
+    logger.info("Source %d size sampling finished: %d rows, %d bytes written to %s",
+                source_index + 1, sum(written.values()), sum(written_bytes.values()),
+                source["output_path"])
+    return seen, seen_bytes, written, written_bytes
 
 
 def count_sampled_lengths(source_index, source, micro_workers, tokenizer_name, progress, logger):
@@ -453,11 +534,40 @@ def sample_targets(sources, mode, total):
     return targets
 
 
+def size_targets(sources, total_bytes):
+    source_bytes = apportion(total_bytes, [source["source_total"] for source in sources])
+    targets = {}
+    for index, (source, amount) in enumerate(zip(sources, source_bytes)):
+        bucket_bytes = apportion(amount, [source["quotas"][bucket] for bucket in BUCKETS])
+        targets.update({(index, bucket): count for bucket, count in zip(BUCKETS, bucket_bytes)})
+    return targets
+
+
+def checkpoint_path(source):
+    path = source["output_path"]
+    return path.with_name(path.name + ".sampling.json")
+
+
+def checkpoint_signature(index, source, config, requested_targets):
+    data = {
+        "index": index, "input_path": source["input_path"],
+        "files": [(str(path), path.stat().st_size, path.stat().st_mtime_ns)
+                  for path in source["files"]],
+        "targets": {bucket: requested_targets[(index, bucket)] for bucket in BUCKETS},
+        "quotas": {bucket: str(source["quotas"][bucket]) for bucket in BUCKETS},
+        "min_context_length": source["min_context_length"],
+        "max_context_length": source["max_context_length"],
+        "tokenizer": config["tokenizer"], "seed": config["seed"],
+    }
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def existing_output_counts(path, progress):
     """Count valid output rows without loading a tokenizer or the input source."""
     counts = {bucket: 0 for bucket in BUCKETS}
+    byte_counts = {bucket: 0 for bucket in BUCKETS}
     processed = 0
-    with path.open("r", encoding="utf-8") as handle:
+    with path.open("r", encoding="utf-8", newline="") as handle:
         for line_number, line in enumerate(handle, 1):
             processed += 1
             if processed == 1024:
@@ -467,9 +577,271 @@ def existing_output_counts(path, progress):
                 continue
             bucket, _ = row_bucket(path, line_number, line, -1, -1)
             counts[bucket] += 1
+            byte_counts[bucket] += output_row_bytes(line)
     if processed:
         progress.update(processed)
-    return counts
+    return counts, byte_counts
+
+
+def _run_sampling_gib(config, global_workers, micro_workers, logger, resume):
+    sources = config["sources"]
+    tokenizer_name = config["tokenizer"]
+    requested = size_targets(sources, config["total_bytes"])
+    targets = requested.copy()
+    active_sources = min(global_workers, len(sources))
+    print(f"Sampling up to {active_sources} source(s) at once, "
+          f"with {micro_workers} worker(s) per source...", flush=True)
+    print(f"Progress log: {config['log_path']}", flush=True)
+    logger.info("Size run started: total_gib=%s, target_bytes=%d, sources=%d, "
+                "global_workers=%d, micro_workers=%d, mode=%s, resume=%s",
+                config["total_gib"], config["total_bytes"], len(sources),
+                global_workers, micro_workers, config["mode"], resume)
+    protected = {config["summary_path"], config["log_path"]}
+    if config["context_plot_path"] is not None:
+        protected.add(config["context_plot_path"])
+    protected.update(source["output_path"] for source in sources)
+    protected.update(file for source in sources for file in source["files"])
+    for path in protected:
+        if path.exists() and not path.is_file():
+            raise ValueError(f"expected a file path: {path}")
+    checkpoints = [checkpoint_path(source) for source in sources]
+    if len(set(checkpoints)) != len(checkpoints):
+        raise ValueError("two sources use the same sampling checkpoint path")
+    for path in checkpoints:
+        if path in protected:
+            raise ValueError(f"sampling checkpoint path conflicts with another file: {path}")
+        if path.exists() and not path.is_file():
+            raise ValueError(f"sampling checkpoint path is not a file: {path}")
+
+    signatures = [checkpoint_signature(index, source, config, requested)
+                  for index, source in enumerate(sources)]
+    eligible = {(index, bucket): 0 for index in range(len(sources)) for bucket in BUCKETS}
+    eligible_bytes = eligible.copy()
+    written = eligible.copy()
+    written_bytes = eligible.copy()
+    line_counts = [0] * len(sources)
+    template_errors = [None] * len(sources)
+    invalid_errors = [None] * len(sources)
+    ratio_fallback_used = [False] * len(sources)
+    insufficient_sources = set()
+    resumed = set()
+    with ThreadPoolExecutor(max_workers=active_sources) as executor:
+        if resume:
+            with tqdm(desc="Checking existing outputs", unit="line") as bar, ProgressReporter(
+                logger, bar, "Resume check", config["log_interval_seconds"]
+            ) as progress:
+                futures = {}
+                for index, (source, checkpoint) in enumerate(zip(sources, checkpoints)):
+                    output = source["output_path"]
+                    if not output.is_file() or not checkpoint.is_file():
+                        continue
+                    try:
+                        state = json.loads(checkpoint.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        logger.warning("Source %d checkpoint is invalid; resampling", index + 1)
+                        continue
+                    if not isinstance(state, dict) or state.get("signature") != signatures[index]:
+                        logger.info("Source %d checkpoint does not match; resampling", index + 1)
+                        continue
+                    futures[executor.submit(existing_output_counts, output, progress)] = (index, state)
+                for future in as_completed(futures):
+                    index, state = futures[future]
+                    try:
+                        counts, sizes = future.result()
+                        expected_counts = state["sampled"]
+                        expected_sizes = state["sampled_bytes"]
+                        actual_targets = state["targets"]
+                        valid = (all(counts[b] == expected_counts[b] and
+                                     sizes[b] == expected_sizes[b] and
+                                     isinstance(actual_targets[b], int) and
+                                     actual_targets[b] >= 0 for b in BUCKETS) and
+                                 sum(sizes.values()) == sources[index]["output_path"].stat().st_size)
+                    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+                        valid = False
+                    if not valid:
+                        logger.warning("Source %d existing output differs from checkpoint; "
+                                       "resampling", index + 1)
+                        continue
+                    resumed.add(index)
+                    for bucket in BUCKETS:
+                        targets[(index, bucket)] = actual_targets[bucket]
+                        written[(index, bucket)] = counts[bucket]
+                        written_bytes[(index, bucket)] = sizes[bucket]
+                    ratio_fallback_used[index] = bool(state.get("ratio_fallback_used", False))
+                    if state.get("insufficient_source", False):
+                        insufficient_sources.add(index)
+                    logger.info("Source %d resumed: %d rows, %d bytes; skipped input scan",
+                                index + 1, sum(counts.values()), sum(sizes.values()))
+
+        pending = [(index, source) for index, source in enumerate(sources)
+                   if index not in resumed]
+        logger.info("Resume check finished: %d source(s) skipped, %d to sample",
+                    len(resumed), len(pending))
+        with tqdm(desc="Counting eligible rows", unit="line") as bar, ProgressReporter(
+            logger, bar, "Eligibility scan", config["log_interval_seconds"]
+        ) as progress:
+            futures = {executor.submit(count_source, index, source, micro_workers,
+                                       tokenizer_name, progress, logger): index
+                       for index, source in pending}
+            for future in as_completed(futures):
+                index = futures[future]
+                counts, sizes, processed, template_skipped, invalid_skipped = future.result()
+                for bucket in BUCKETS:
+                    eligible[(index, bucket)] = counts[bucket]
+                    eligible_bytes[(index, bucket)] = sizes[bucket]
+                line_counts[index] = processed
+                template_errors[index] = template_skipped
+                invalid_errors[index] = invalid_skipped
+
+        for index, source in pending:
+            requested_total = sum(requested[(index, bucket)] for bucket in BUCKETS)
+            available_total = sum(eligible_bytes[(index, bucket)] for bucket in BUCKETS)
+            if available_total < requested_total:
+                insufficient_sources.add(index)
+                for bucket in BUCKETS:
+                    targets[(index, bucket)] = eligible_bytes[(index, bucket)]
+                ratio_fallback_used[index] = (
+                    requested[(index, "think")] * available_total !=
+                    eligible_bytes[(index, "think")] * requested_total
+                ) if available_total else False
+                logger.warning("Source %d has only %d eligible bytes for %d requested; "
+                               "writing all eligible rows; expected shortfall=%d bytes",
+                               index + 1, available_total, requested_total,
+                               requested_total - available_total)
+            elif any(requested[(index, bucket)] > eligible_bytes[(index, bucket)]
+                     for bucket in BUCKETS):
+                natural = apportion(requested_total,
+                                   [eligible_bytes[(index, bucket)] for bucket in BUCKETS])
+                for bucket, amount in zip(BUCKETS, natural):
+                    targets[(index, bucket)] = amount
+                ratio_fallback_used[index] = True
+                logger.warning("Source %d requested thinking split unavailable; "
+                               "using natural eligible byte ratio", index + 1)
+            logger.info("Source %d size quota: %d bytes (%d think, %d no_think) -> %s",
+                        index + 1, sum(targets[(index, b)] for b in BUCKETS),
+                        targets[(index, "think")], targets[(index, "no_think")],
+                        source["output_path"])
+            checkpoint = checkpoints[index]
+            if checkpoint.exists():
+                checkpoint.unlink()
+            source["output_path"].parent.mkdir(parents=True, exist_ok=True)
+            source["output_path"].write_text("", encoding="utf-8")
+
+        sampling_lines = sum(line_counts[index] for index, _ in pending)
+        with tqdm(total=sampling_lines, desc="Writing samples", unit="line") as bar, ProgressReporter(
+            logger, bar, "Sampling scan", config["log_interval_seconds"], total=sampling_lines
+        ) as progress:
+            futures = {executor.submit(
+                sample_source_bytes, index, source, micro_workers, tokenizer_name,
+                {bucket: targets[(index, bucket)] for bucket in BUCKETS},
+                {bucket: eligible_bytes[(index, bucket)] for bucket in BUCKETS},
+                config["seed"], progress, logger
+            ): index for index, source in pending}
+            for future in as_completed(futures):
+                index = futures[future]
+                seen, seen_bytes, counts, sizes = future.result()
+                for bucket in BUCKETS:
+                    if (seen[bucket] != eligible[(index, bucket)] or
+                            seen_bytes[bucket] != eligible_bytes[(index, bucket)]):
+                        raise ValueError(f"source {index + 1} changed during sampling; run again")
+                    written[(index, bucket)] = counts[bucket]
+                    written_bytes[(index, bucket)] = sizes[bucket]
+                output = sources[index]["output_path"]
+                if output.stat().st_size != sum(sizes.values()):
+                    raise ValueError(f"output size changed during sampling: {output}")
+                state = {"signature": signatures[index],
+                         "targets": {b: targets[(index, b)] for b in BUCKETS},
+                         "sampled": counts, "sampled_bytes": sizes,
+                         "ratio_fallback_used": ratio_fallback_used[index],
+                         "insufficient_source": index in insufficient_sources}
+                checkpoint = checkpoints[index]
+                temporary = checkpoint.with_name(checkpoint.name + ".tmp")
+                temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+                temporary.replace(checkpoint)
+
+        lengths = []
+        sampled_total = sum(written.values())
+        if tokenizer_name:
+            with tqdm(total=sampled_total, desc="Counting sampled tokens",
+                      unit="sample") as bar, ProgressReporter(
+                logger, bar, "Sampled context lengths", config["log_interval_seconds"],
+                total=sampled_total
+            ) as progress:
+                futures = [executor.submit(count_sampled_lengths, index, source,
+                                           micro_workers, tokenizer_name, progress, logger)
+                           for index, source in enumerate(sources)]
+                for future in as_completed(futures):
+                    lengths.extend(future.result())
+            if len(lengths) != sampled_total:
+                raise ValueError("sampled output changed before context length counting")
+
+    overall_bytes = sum(written_bytes.values())
+    think_bytes = sum(written_bytes[(index, "think")] for index in range(len(sources)))
+    no_think_bytes = overall_bytes - think_bytes
+    context_stats = describe(lengths)
+    context_stats["status"] = "evaluated" if tokenizer_name else "not_configured"
+    context_stats["plot_path"] = str(config["context_plot_path"]) if tokenizer_name else None
+    summary = {
+        "mode": config["mode"], "sampling_unit": "gib",
+        "total_gib": float(config["total_gib"]), "target_bytes": config["total_bytes"],
+        "sampled_total": sampled_total, "sampled_bytes": overall_bytes,
+        "sampled_gib": overall_bytes / GIB,
+        "shortfall_bytes": max(0, config["total_bytes"] - overall_bytes),
+        "excess_bytes": max(0, overall_bytes - config["total_bytes"]),
+        "seed": config["seed"], "global_workers": global_workers,
+        "micro_workers": micro_workers, "resume": resume,
+        "resumed_sources": len(resumed),
+        "insufficient_sources": len(insufficient_sources),
+        "log_path": str(config["log_path"]),
+        "thinking": {
+            "think": sum(written[(index, "think")] for index in range(len(sources))),
+            "no_think": sum(written[(index, "no_think")] for index in range(len(sources))),
+            "think_bytes": think_bytes, "no_think_bytes": no_think_bytes,
+            "think_percentage": 100 * think_bytes / overall_bytes if overall_bytes else None,
+            "no_think_percentage": 100 * no_think_bytes / overall_bytes if overall_bytes else None,
+        },
+        "context_length": context_stats,
+        "sources": [
+            {"input_path": source["input_path"],
+             "output_path": str(source["output_path"]),
+             "files": [str(file) for file in source["files"]],
+             "source_total": float(source["source_total"]),
+             "source_target_bytes": sum(requested[(index, b)] for b in BUCKETS),
+             "source_shortfall_bytes": max(0, sum(requested[(index, b)] for b in BUCKETS) -
+                                           sum(written_bytes[(index, b)] for b in BUCKETS)),
+             "source_excess_bytes": max(0, sum(written_bytes[(index, b)] for b in BUCKETS) -
+                                        sum(requested[(index, b)] for b in BUCKETS)),
+             "think_percentage": float(source["quotas"]["think"]),
+             "no_think_percentage": float(source["quotas"]["no_think"]),
+             "requested_sample_bytes": {b: requested[(index, b)] for b in BUCKETS},
+             "effective_sample_bytes": {b: targets[(index, b)] for b in BUCKETS},
+             "status": "resumed" if index in resumed else "sampled",
+             "insufficient_source": index in insufficient_sources,
+             "ratio_fallback_used": ratio_fallback_used[index],
+             "chat_template_errors": template_errors[index],
+             "invalid_sample_errors": invalid_errors[index],
+             "eligible": None if index in resumed else {b: eligible[(index, b)] for b in BUCKETS},
+             "eligible_bytes": None if index in resumed else
+                               {b: eligible_bytes[(index, b)] for b in BUCKETS},
+             "sampled": {b: written[(index, b)] for b in BUCKETS},
+             "sampled_bytes": {b: written_bytes[(index, b)] for b in BUCKETS},
+             "min_context_length": source["min_context_length"],
+             "max_context_length": source["max_context_length"]}
+            for index, source in enumerate(sources)
+        ],
+    }
+    summary_path = config["summary_path"]
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    if tokenizer_name:
+        save_histogram(lengths, "Sampled context length", "Tokens",
+                       config["context_plot_path"].name, summary_path.parent)
+    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+                            encoding="utf-8")
+    logger.info("Size run completed: %d rows, %d/%d bytes; shortfall=%d, excess=%d; "
+                "summary=%s; plot=%s", sampled_total, overall_bytes, config["total_bytes"],
+                summary["shortfall_bytes"], summary["excess_bytes"],
+                summary_path, config["context_plot_path"])
+    return summary
 
 
 def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
@@ -480,6 +852,8 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
     resume = config["resume"] if resume is None else resume
     if not isinstance(resume, bool):
         raise ValueError("resume must be true or false")
+    if config["sampling_unit"] == "gib":
+        return _run_sampling_gib(config, global_workers, micro_workers, logger, resume)
     tokenizer_name = config["tokenizer"]
     active_sources = min(global_workers, len(config["sources"]))
     print(f"Sampling up to {active_sources} source(s) at once, "
@@ -502,6 +876,7 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
         raise ValueError(f"context plot path is not a file: {plot_path}")
 
     counts = {(index, bucket): 0 for index in range(len(config["sources"])) for bucket in BUCKETS}
+    output_bytes = {(index, bucket): 0 for index in range(len(config["sources"])) for bucket in BUCKETS}
     template_errors = [None] * len(config["sources"])
     invalid_errors = [None] * len(config["sources"])
     line_counts = [0] * len(config["sources"])
@@ -519,7 +894,7 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                 for index, future in futures.items():
                     source = config["sources"][index]
                     try:
-                        output_counts = future.result()
+                        output_counts, existing_bytes = future.result()
                     except (OSError, UnicodeError, ValueError) as exc:
                         logger.warning("Source %d existing output is invalid; resampling: %s",
                                        index + 1, exc)
@@ -529,6 +904,7 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                         resumed.add(index)
                         for bucket in BUCKETS:
                             counts[(index, bucket)] = output_counts[bucket]
+                            output_bytes[(index, bucket)] = existing_bytes[bucket]
                         logger.info("Source %d resumed: existing output satisfies %d total "
                                     "(%d think, %d no_think); skipped input scan and sampling: %s",
                                     index + 1, sum(output_counts.values()),
@@ -550,7 +926,7 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                                                tokenizer_name, progress, logger))
                        for index, source in pending]
             for index, future in futures:
-                bucket_counts, processed, template_skipped, invalid_skipped = future.result()
+                bucket_counts, _, processed, template_skipped, invalid_skipped = future.result()
                 for bucket in BUCKETS:
                     counts[(index, bucket)] += bucket_counts[bucket]
                 line_counts[index] = processed
@@ -605,10 +981,12 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                              set(rngs[key[0]].sample(range(available), target)))
         seen = {key: 0 for key in counts}
         written = {key: 0 for key in counts}
+        written_bytes = {key: 0 for key in counts}
         for index in resumed:
             for bucket in BUCKETS:
                 seen[(index, bucket)] = counts[(index, bucket)]
                 written[(index, bucket)] = counts[(index, bucket)]
+                written_bytes[(index, bucket)] = output_bytes[(index, bucket)]
         for _, source in pending:
             output_path = source["output_path"]
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -623,10 +1001,11 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                 progress, logger
             )) for index, source in sampling_sources]
             for index, future in futures:
-                source_seen, source_written = future.result()
+                source_seen, source_written, source_written_bytes = future.result()
                 for bucket in BUCKETS:
                     seen[(index, bucket)] = source_seen[bucket]
                     written[(index, bucket)] = source_written[bucket]
+                    written_bytes[(index, bucket)] = source_written_bytes[bucket]
         if any(seen[(index, bucket)] != counts[(index, bucket)] or
                written[(index, bucket)] != targets[(index, bucket)]
                for index, _ in sampling_sources for bucket in BUCKETS):
@@ -659,8 +1038,10 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                                   if tokenizer_name else None)
 
     summary = {
-        "mode": config["mode"], "total_samples": config["total_samples"],
+        "mode": config["mode"], "sampling_unit": "samples",
+        "total_samples": config["total_samples"],
         "sampled_total": overall_total,
+        "sampled_bytes": sum(written_bytes.values()),
         "shortfall": config["total_samples"] - overall_total,
         "seed": config["seed"], "global_workers": global_workers,
         "micro_workers": micro_workers, "resume": resume,
@@ -694,6 +1075,7 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
              "eligible": (None if index in resumed else
                           {bucket: counts[(index, bucket)] for bucket in BUCKETS}),
              "sampled": {bucket: written[(index, bucket)] for bucket in BUCKETS},
+             "sampled_bytes": {bucket: written_bytes[(index, bucket)] for bucket in BUCKETS},
              "min_context_length": source["min_context_length"],
              "max_context_length": source["max_context_length"]}
             for index, source in enumerate(config["sources"])
@@ -736,15 +1118,22 @@ def main(argv=None):
     parser.add_argument("--micro-workers", type=int,
                         help="Workers processing chunks within each source")
     parser.add_argument("--resume", action="store_true", default=None,
-                        help="Skip a source when its output has the requested total and thinking split")
+                        help="Reuse completed source outputs that match their quotas")
     args = parser.parse_args(argv)
     try:
         summary = run(args.config, global_workers=args.global_workers,
                       micro_workers=args.micro_workers, resume=args.resume)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         parser.exit(1, f"error: {exc}\n")
-    print(f"Sampled {summary['sampled_total']}/{summary['total_samples']} rows from "
-          f"{len(summary['sources'])} sources (shortfall: {summary['shortfall']}).")
+    if summary["sampling_unit"] == "gib":
+        print(f"Sampled {summary['sampled_total']} rows, "
+              f"{summary['sampled_gib']:.6f}/{summary['total_gib']:.6f} GiB from "
+              f"{len(summary['sources'])} sources "
+              f"(shortfall: {summary['shortfall_bytes']} bytes; "
+              f"excess: {summary['excess_bytes']} bytes).")
+    else:
+        print(f"Sampled {summary['sampled_total']}/{summary['total_samples']} rows from "
+              f"{len(summary['sources'])} sources (shortfall: {summary['shortfall']}).")
     return 0
 
 
