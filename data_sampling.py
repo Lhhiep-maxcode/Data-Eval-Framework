@@ -259,6 +259,48 @@ def worker_tokenizer():
     return _WORKER_STATE.tokenizer
 
 
+def normalize_tool_arguments(messages, source_file, line_number):
+    """Parse JSON argument strings into objects expected by chat templates."""
+    changed = False
+    for message_index, message in enumerate(messages):
+        calls = message.get("tool_calls")
+        if calls is None:
+            calls = []
+        if not isinstance(calls, list) or not all(isinstance(call, dict) for call in calls):
+            raise InvalidSampleError(
+                f"{source_file} line {line_number}: messages[{message_index}].tool_calls "
+                "must be a list of objects"
+            )
+        functions = [call["function"] for call in calls if "function" in call]
+        if message.get("function_call") is not None:
+            functions.append(message["function_call"])
+        for function in functions:
+            if not isinstance(function, dict):
+                raise InvalidSampleError(
+                    f"{source_file} line {line_number}: messages[{message_index}] "
+                    "tool function must be an object"
+                )
+            if "arguments" not in function:
+                continue
+            arguments = function["arguments"]
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError as exc:
+                    raise InvalidSampleError(
+                        f"{source_file} line {line_number}: messages[{message_index}] "
+                        f"tool arguments contain invalid JSON: {exc}"
+                    ) from exc
+                changed = True
+            if not isinstance(arguments, dict):
+                raise InvalidSampleError(
+                    f"{source_file} line {line_number}: messages[{message_index}] "
+                    "tool arguments must be a JSON object"
+                )
+            function["arguments"] = arguments
+    return changed
+
+
 def row_bucket(source_file, line_number, line, minimum, maximum, measure_length=False):
     try:
         record = json.loads(line)
@@ -279,13 +321,15 @@ def row_bucket(source_file, line_number, line, minimum, maximum, measure_length=
         tools = []
     if not isinstance(tools, list):
         raise InvalidSampleError(f"{source_file} line {line_number}: tools must be a list")
+    changed = normalize_tool_arguments(messages, source_file, line_number)
     length = None
     if minimum != -1 or maximum != -1 or measure_length:
         length = token_length(worker_tokenizer(), messages, tools, source_file, line_number)
         if (minimum != -1 and length < minimum) or (maximum != -1 and length > maximum):
             return None
     bucket = "think" if classify_thinking(messages)["thinking"] else "no_think"
-    return bucket, length
+    output_line = json.dumps(record, ensure_ascii=False) + "\n" if changed else line
+    return bucket, length, output_line
 
 
 def output_row_bytes(line):
@@ -329,14 +373,14 @@ def process_chunk(task):
             counts["invalid_sample_errors"] += 1
             continue
         if result is not None:
-            bucket, length = result
+            bucket, length, output_line = result
             if stage == "count":
                 counts[bucket] += 1
-                counts[f"{bucket}_bytes"] += output_row_bytes(line)
+                counts[f"{bucket}_bytes"] += output_row_bytes(output_line)
             elif stage == "lengths":
                 rows.append(length)
             else:
-                rows.append((line, bucket))
+                rows.append((output_line, bucket))
     return source_index, source_file, len(chunk), counts if stage == "count" else rows
 
 
@@ -575,7 +619,11 @@ def existing_output_counts(path, progress):
                 processed = 0
             if not line.strip():
                 continue
-            bucket, _ = row_bucket(path, line_number, line, -1, -1)
+            bucket, _, output_line = row_bucket(path, line_number, line, -1, -1)
+            if output_line != line:
+                raise InvalidSampleError(
+                    f"{path} line {line_number}: tool arguments require normalization; resample"
+                )
             counts[bucket] += 1
             byte_counts[bucket] += output_row_bytes(line)
     if processed:

@@ -599,3 +599,120 @@ def test_gib_mode_still_writes_context_length_png(tmp_path, monkeypatch):
     assert (tmp_path / "sampling_context_length.png").read_bytes().startswith(
         b"\x89PNG\r\n\x1a\n"
     )
+
+
+@pytest.mark.parametrize("sampling_unit,micro_workers", [("samples", 2), ("gib", 1)])
+def test_tool_argument_strings_are_rendered_and_saved_as_objects(
+    tmp_path, sampling_unit, micro_workers
+):
+    from transformers import AutoTokenizer, BertTokenizerFast
+
+    vocabulary = tmp_path / "vocab.txt"
+    vocabulary.write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nquestion\n",
+                          encoding="utf-8")
+    tokenizer = BertTokenizerFast(vocab_file=str(vocabulary))
+    # Iterating .items() reproduces templates that reject string arguments.
+    tokenizer.chat_template = (
+        "{% for message in messages %}{{ message['content'] }} "
+        "{% for call in message.get('tool_calls', []) %}"
+        "{% for key, value in call['function']['arguments'].items() %}"
+        "{{ key }} {{ value }} {% endfor %}{% endfor %}"
+        "{% if message.get('function_call') %}"
+        "{% for key, value in message['function_call']['arguments'].items() %}"
+        "{{ key }} {{ value }} {% endfor %}{% endif %}{% endfor %}"
+    )
+    tokenizer.save_pretrained(str(tmp_path / "tokenizer"))
+    row = sample("search", tools=[{
+        "type": "function", "function": {"name": "search", "parameters": {
+            "type": "object", "properties": {"query": {"type": "string"}}}}
+    }])
+    row["messages"][-1]["tool_calls"] = [
+        {"id": "call_1", "type": "function", "function": {
+            "name": "search", "arguments": '{"query":"Việt Nam","options":{"limit":2}}'}},
+        {"id": "call_2", "type": "function", "function": {
+            "name": "search", "arguments": {"query": "already an object"}}},
+        {"id": "call_3", "type": "function", "function": {
+            "name": "search", "arguments": "{}"}},
+    ]
+    row["messages"].extend([
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"result":"text"}'},
+        {"role": "assistant", "content": "follow up", "function_call": {
+            "name": "search", "arguments": '{"query":"next"}'}},
+    ])
+    source = tmp_path / "data" / "one.jsonl"
+    output = tmp_path / "out" / "one.jsonl"
+    write_jsonl(source, [row])
+    original_bytes = source.read_bytes()
+    quota = {"total_samples": 1} if sampling_unit == "samples" else {"total_gib": 0.001}
+    source_total = 1 if sampling_unit == "samples" else 0.001
+    config = write_config(tmp_path / "sampling.yaml", sampling_unit=sampling_unit,
+                          tokenizer="tokenizer", mode="absolute", resume=True,
+                          micro_workers=micro_workers, **quota,
+                          sources=[{"input_path": "data/one.jsonl",
+                                    "output_path": "out/one.jsonl",
+                                    "source_total": source_total, "think": 0, "no_think": 100,
+                                    "max_context_length": 512}])
+    summary = data_sampling.run(config)
+    saved = read_jsonl(output)[0]
+    calls = saved["messages"][1]["tool_calls"]
+    assert calls[0]["function"]["arguments"] == {"query": "Việt Nam", "options": {"limit": 2}}
+    assert calls[1] == row["messages"][1]["tool_calls"][1]
+    assert calls[2]["function"]["arguments"] == {}
+    assert saved["messages"][3]["function_call"]["arguments"] == {"query": "next"}
+    assert saved["messages"][2] == row["messages"][2]
+    assert saved["tools"] == row["tools"]
+    assert source.read_bytes() == original_bytes
+    assert summary["sources"][0]["chat_template_errors"] == 0
+    assert summary["sampled_total"] == 1
+    assert summary["sampled_bytes"] == output.stat().st_size
+    assert summary["sources"][0]["sampled_bytes"]["no_think"] == output.stat().st_size
+    reloaded = AutoTokenizer.from_pretrained(str(tmp_path / "tokenizer"))
+    tokens = reloaded.apply_chat_template(saved["messages"], tools=saved["tools"],
+                                          tokenize=True, add_generation_prompt=False)
+    assert summary["context_length"]["max"] == len(tokens)
+    if sampling_unit == "gib":
+        assert summary["sources"][0]["eligible_bytes"]["no_think"] == output.stat().st_size
+    resumed = data_sampling.run(config)
+    assert resumed["resumed_sources"] == 1
+
+
+def test_invalid_tool_arguments_are_skipped_without_loading_tokenizer(tmp_path, monkeypatch):
+    monkeypatch.setattr(data_sampling.AutoTokenizer, "from_pretrained",
+                        lambda name: pytest.fail("tokenizer should not load"))
+    rows = []
+    for arguments in ('{bad json}', '', '[]', 'null', '"text"', [], None):
+        row = sample("bad arguments")
+        row["messages"][-1]["tool_calls"] = [{"type": "function", "function": {
+            "name": "search", "arguments": arguments}}]
+        rows.append(row)
+    good = sample("good arguments")
+    good["messages"][-1]["tool_calls"] = [{"type": "function", "function": {
+        "name": "search", "arguments": '{"query":"ok"}'}}]
+    write_jsonl(tmp_path / "data" / "one.jsonl", rows + [good])
+    config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=1,
+                          sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
+                                    "source_total": 1, "think": 0, "no_think": 100}])
+    summary = data_sampling.run(config)
+    saved = read_jsonl(tmp_path / "out" / "one.jsonl")
+    assert len(saved) == 1
+    assert saved[0]["messages"][-1]["tool_calls"][0]["function"]["arguments"] == {"query": "ok"}
+    assert summary["sources"][0]["invalid_sample_errors"] == len(rows)
+    assert summary["sources"][0]["chat_template_errors"] == 0
+
+
+def test_resume_resamples_old_output_with_string_tool_arguments(tmp_path):
+    row = sample("call")
+    row["messages"][-1]["tool_calls"] = [{"type": "function", "function": {
+        "name": "search", "arguments": '{"query":"ok"}'}}]
+    write_jsonl(tmp_path / "data" / "one.jsonl", [row])
+    output = tmp_path / "out" / "one.jsonl"
+    write_jsonl(output, [row])
+    config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=1,
+                          resume=True,
+                          sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
+                                    "source_total": 1, "think": 0, "no_think": 100}])
+    summary = data_sampling.run(config)
+    assert summary["resumed_sources"] == 0
+    assert read_jsonl(output)[0]["messages"][-1]["tool_calls"][0]["function"]["arguments"] == {
+        "query": "ok"
+    }
