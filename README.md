@@ -28,7 +28,9 @@ To continue a run, set `resume: true` in the YAML file or pass `--resume` on the
 python data_sampling.py config/sampling.yaml --resume
 ```
 
-In sample-count mode, the sampler checks whether each existing output has the requested row count and `think`/`no_think` split. In GiB mode, it checks a checkpoint beside each completed output (`output.jsonl.sampling.json`) and verifies the output's row counts and byte sizes. The checkpoint also records any natural-ratio fallback or source shortfall. Matching sources are skipped without scanning their inputs. Missing or mismatched outputs are sampled again. The progress bar and log show the resume check; the summary records `resumed_sources` and each source's `status`. For a resumed source, `eligible` is `null` because its input was not scanned. Context lengths and the PNG chart are still computed from all final output files when `tokenizer` is configured.
+In sample-count mode, the sampler checks whether each existing output has the requested row count and `think`/`no_think` split. In GiB mode, it checks a checkpoint beside each completed output (`output.jsonl.sampling.json`) and verifies the output's row counts and byte sizes. The checkpoint also records any natural-ratio fallback or source shortfall. Matching outputs are reused. Missing or mismatched outputs are sampled again. The progress bar and log show the resume check; the summary records `resumed_sources` and each source's `status`. For a resumed source, `eligible` is `null`. Context lengths and the PNG chart are still computed from all final output files when `tokenizer` is configured.
+
+For `distribution: natural` in sample-count mode, resume scans the eligible input again to calculate the expected split, then skips rewriting an output that already matches it. GiB mode can reuse its saved natural split directly from the checkpoint.
 
 The sampler appends timestamped progress to `log_path`, including each source's start and finish, eligible and selected counts, periodic processed-row totals, and errors. The `tqdm` bars remain visible in the terminal. To watch the log while the sampler runs, use `tail -f sampled_data/sampling.log` in Bash or `Get-Content sampled_data/sampling.log -Wait` in PowerShell.
 
@@ -61,7 +63,7 @@ sources:
     max_context_length: -1
 ```
 
-The `source_total` values add to **100%**, so each source receives 500 of the 1,000 rows. Within source A, 60% are non-thinking (300 rows) and 40% are thinking (200 rows). Source B contributes 250 of each. Each source's `think` and `no_think` values must add to **100%**. A glob's allocation applies across all matched files, which are merged into that source's `output_path`.
+The `source_total` values add to **100%**, so each source receives 500 of the 1,000 rows. Within source A, 60% are non-thinking (300 rows) and 40% are thinking (200 rows). Source B contributes 250 of each. Each source using a fixed split must have `think` and `no_think` values that add to **100%**. A glob's allocation applies across all matched files, which are merged into that source's `output_path`.
 
 ### Absolute mode
 
@@ -121,6 +123,30 @@ This requests about 6 GiB from source A and 4 GiB from source B. Within source A
 
 Whole JSONL rows are kept. A row may cross a byte target when including it gets closer to that target, so an output can be slightly larger than requested. If a source has fewer eligible bytes than its quota, the sampler writes *all* its eligible rows and reports the shortfall; it does not transfer that quota to another source. The summary includes `target_bytes`, `sampled_bytes`, `shortfall_bytes`, `excess_bytes`, and per-source byte figures. In GiB mode, the overall thinking percentages are based on output bytes; the summary also includes row counts. GiB resume uses one small `.sampling.json` file beside each output JSONL file.
 
+### Use a source's natural thinking distribution
+
+Set `distribution: natural` on that source and omit both `think` and `no_think`:
+
+```yaml
+sampling_unit: gib
+mode: percentage
+total_gib: 10
+sources:
+  - input_path: '/datasets/source_a/**/*.jsonl'
+    output_path: /samples/source_a.jsonl
+    source_total: 60
+    distribution: natural
+  - input_path: '/datasets/source_b/**/*.jsonl'
+    output_path: /samples/source_b.jsonl
+    source_total: 40
+    think: 30
+    no_think: 70
+```
+
+Source A automatically uses its eligible data's natural split; source B uses a fixed 30/70 split. The natural split is measured after context filtering, invalid-row exclusion, and tool-argument conversion. With `sampling_unit: samples`, it uses row counts. With `sampling_unit: gib`, it uses output bytes. Row rounding or whole-row size limits can make the final split slightly different. `source_total` keeps its usual meaning in both percentage and absolute modes.
+
+The log records the eligible thinking and non-thinking totals. The summary marks the source as `distribution: natural` and reports the calculated bucket quotas and actual output in `requested_sample_counts`/`requested_sample_bytes` and `sampled`/`sampled_bytes`. Its configured `think_percentage` and `no_think_percentage` are `null` because no fixed percentages were requested. Choosing a natural distribution does not count as a ratio fallback.
+
 ### Sampling YAML fields
 
 | Field | Meaning |
@@ -141,8 +167,9 @@ Whole JSONL rows are kept. A row may cross a byte target when including it gets 
 | `sources[].input_path` | One JSONL file or a recursive glob matching several JSONL files |
 | `sources[].output_path` | One concrete `.jsonl` file for all sampled rows from that source entry |
 | `sources[].source_total` | In percentage mode, the source's share of the total (all shares sum to 100). In absolute mode, its row count or GiB amount (all values sum to `total_samples` or `total_gib`) |
-| `sources[].think` | Percentage of this source's allocated rows or bytes that should be thinking, from 0 to 100 |
-| `sources[].no_think` | Percentage of this source's allocated rows or bytes that should be non-thinking, from 0 to 100; together with `think`, must sum to 100 |
+| `sources[].distribution` | `fixed` (default) uses explicit percentages; `natural` derives the split from eligible rows or bytes |
+| `sources[].think` | Required for `fixed`: percentage of this source's allocated rows or bytes that should be thinking, from 0 to 100. Omit for `natural` |
+| `sources[].no_think` | Required for `fixed`: non-thinking percentage; together with `think`, must sum to 100. Omit for `natural` |
 | `sources[].min_context_length` | Inclusive minimum tokens after the chat template; `-1` disables the minimum; default `-1` |
 | `sources[].max_context_length` | Inclusive maximum tokens after the chat template; `-1` disables the maximum; default `-1` |
 

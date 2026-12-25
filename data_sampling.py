@@ -174,13 +174,21 @@ def load_config(config_path):
                               if sampling_unit == "gib" else
                               nonnegative_integer(item["source_total"], total_name)))
         source_total_sum += source_total
-        quotas = {}
-        for bucket in BUCKETS:
-            name = f"sources[{source_index}].{bucket}"
-            if bucket not in item:
-                raise ValueError(f"{name} is required")
-            quotas[bucket] = parse_percentage(item[bucket], name)
-        if sum(quotas.values()) != 100:
+        distribution = item.get("distribution", "fixed")
+        if distribution not in ("fixed", "natural"):
+            raise ValueError(f"sources[{source_index}].distribution must be 'fixed' or 'natural'")
+        quotas = {bucket: None for bucket in BUCKETS}
+        if distribution == "natural":
+            if any(bucket in item for bucket in BUCKETS):
+                raise ValueError(f"sources[{source_index}]: omit think and no_think "
+                                 "when distribution is 'natural'")
+        else:
+            for bucket in BUCKETS:
+                name = f"sources[{source_index}].{bucket}"
+                if bucket not in item:
+                    raise ValueError(f"{name} is required")
+                quotas[bucket] = parse_percentage(item[bucket], name)
+        if distribution == "fixed" and sum(quotas.values()) != 100:
             raise ValueError(f"sources[{source_index}].think and no_think must sum to 100")
 
         files = source_files(pattern, config_dir)
@@ -190,7 +198,7 @@ def load_config(config_path):
             all_files.add(file)
         sources.append({"input_path": pattern, "output_path": output_path,
                         "source_total": source_total,
-                        "files": files, "quotas": quotas,
+                        "files": files, "quotas": quotas, "distribution": distribution,
                         "min_context_length": minimum, "max_context_length": maximum})
 
     for output_path in output_paths:
@@ -573,18 +581,32 @@ def sample_targets(sources, mode, total):
                      [source["source_total"] for source in sources])
     targets = {}
     for index, (source, source_count) in enumerate(zip(sources, source_counts)):
+        if source["distribution"] == "natural":
+            continue  # Resolve these bucket targets after the eligibility scan.
         bucket_counts = apportion(source_count, [source["quotas"][bucket] for bucket in BUCKETS])
         targets.update({(index, bucket): count for bucket, count in zip(BUCKETS, bucket_counts)})
-    return targets
+    return source_counts, targets
 
 
 def size_targets(sources, total_bytes):
     source_bytes = apportion(total_bytes, [source["source_total"] for source in sources])
     targets = {}
     for index, (source, amount) in enumerate(zip(sources, source_bytes)):
+        if source["distribution"] == "natural":
+            continue
         bucket_bytes = apportion(amount, [source["quotas"][bucket] for bucket in BUCKETS])
         targets.update({(index, bucket): count for bucket, count in zip(BUCKETS, bucket_bytes)})
-    return targets
+    return source_bytes, targets
+
+
+def natural_targets(index, amount, available):
+    amounts = apportion(amount, [available[(index, bucket)] for bucket in BUCKETS])
+    return {(index, bucket): value for bucket, value in zip(BUCKETS, amounts)}
+
+
+def quota_percentage(source, bucket):
+    value = source["quotas"][bucket]
+    return float(value) if value is not None else None
 
 
 def checkpoint_path(source):
@@ -592,12 +614,14 @@ def checkpoint_path(source):
     return path.with_name(path.name + ".sampling.json")
 
 
-def checkpoint_signature(index, source, config, requested_targets):
+def checkpoint_signature(index, source, config, requested_targets, source_total):
     data = {
         "index": index, "input_path": source["input_path"],
         "files": [(str(path), path.stat().st_size, path.stat().st_mtime_ns)
                   for path in source["files"]],
-        "targets": {bucket: requested_targets[(index, bucket)] for bucket in BUCKETS},
+        "targets": ({"distribution": "natural", "source_total": source_total}
+                    if source["distribution"] == "natural" else
+                    {bucket: requested_targets[(index, bucket)] for bucket in BUCKETS}),
         "quotas": {bucket: str(source["quotas"][bucket]) for bucket in BUCKETS},
         "min_context_length": source["min_context_length"],
         "max_context_length": source["max_context_length"],
@@ -634,7 +658,7 @@ def existing_output_counts(path, progress):
 def _run_sampling_gib(config, global_workers, micro_workers, logger, resume):
     sources = config["sources"]
     tokenizer_name = config["tokenizer"]
-    requested = size_targets(sources, config["total_bytes"])
+    source_totals, requested = size_targets(sources, config["total_bytes"])
     targets = requested.copy()
     active_sources = min(global_workers, len(sources))
     print(f"Sampling up to {active_sources} source(s) at once, "
@@ -661,7 +685,7 @@ def _run_sampling_gib(config, global_workers, micro_workers, logger, resume):
         if path.exists() and not path.is_file():
             raise ValueError(f"sampling checkpoint path is not a file: {path}")
 
-    signatures = [checkpoint_signature(index, source, config, requested)
+    signatures = [checkpoint_signature(index, source, config, requested, source_totals[index])
                   for index, source in enumerate(sources)]
     eligible = {(index, bucket): 0 for index in range(len(sources)) for bucket in BUCKETS}
     eligible_bytes = eligible.copy()
@@ -699,10 +723,15 @@ def _run_sampling_gib(config, global_workers, micro_workers, logger, resume):
                         expected_counts = state["sampled"]
                         expected_sizes = state["sampled_bytes"]
                         actual_targets = state["targets"]
+                        requested_sizes = (state["requested_sample_bytes"]
+                                           if sources[index]["distribution"] == "natural" else
+                                           {b: requested[(index, b)] for b in BUCKETS})
                         valid = (all(counts[b] == expected_counts[b] and
                                      sizes[b] == expected_sizes[b] and
                                      isinstance(actual_targets[b], int) and
-                                     actual_targets[b] >= 0 for b in BUCKETS) and
+                                     actual_targets[b] >= 0 and
+                                     isinstance(requested_sizes[b], int) and
+                                     requested_sizes[b] >= 0 for b in BUCKETS) and
                                  sum(sizes.values()) == sources[index]["output_path"].stat().st_size)
                     except (OSError, UnicodeError, ValueError, KeyError, TypeError):
                         valid = False
@@ -712,6 +741,7 @@ def _run_sampling_gib(config, global_workers, micro_workers, logger, resume):
                         continue
                     resumed.add(index)
                     for bucket in BUCKETS:
+                        requested[(index, bucket)] = requested_sizes[bucket]
                         targets[(index, bucket)] = actual_targets[bucket]
                         written[(index, bucket)] = counts[bucket]
                         written_bytes[(index, bucket)] = sizes[bucket]
@@ -742,13 +772,19 @@ def _run_sampling_gib(config, global_workers, micro_workers, logger, resume):
                 invalid_errors[index] = invalid_skipped
 
         for index, source in pending:
-            requested_total = sum(requested[(index, bucket)] for bucket in BUCKETS)
+            requested_total = source_totals[index]
             available_total = sum(eligible_bytes[(index, bucket)] for bucket in BUCKETS)
+            if source["distribution"] == "natural":
+                requested.update(natural_targets(index, requested_total, eligible_bytes))
+                targets.update({(index, b): requested[(index, b)] for b in BUCKETS})
+                logger.info("Source %d using natural byte distribution: %d think/%d no_think "
+                            "eligible bytes", index + 1, eligible_bytes[(index, "think")],
+                            eligible_bytes[(index, "no_think")])
             if available_total < requested_total:
                 insufficient_sources.add(index)
                 for bucket in BUCKETS:
                     targets[(index, bucket)] = eligible_bytes[(index, bucket)]
-                ratio_fallback_used[index] = (
+                ratio_fallback_used[index] = source["distribution"] == "fixed" and (
                     requested[(index, "think")] * available_total !=
                     eligible_bytes[(index, "think")] * requested_total
                 ) if available_total else False
@@ -799,6 +835,7 @@ def _run_sampling_gib(config, global_workers, micro_workers, logger, resume):
                     raise ValueError(f"output size changed during sampling: {output}")
                 state = {"signature": signatures[index],
                          "targets": {b: targets[(index, b)] for b in BUCKETS},
+                         "requested_sample_bytes": {b: requested[(index, b)] for b in BUCKETS},
                          "sampled": counts, "sampled_bytes": sizes,
                          "ratio_fallback_used": ratio_fallback_used[index],
                          "insufficient_source": index in insufficient_sources}
@@ -854,13 +891,14 @@ def _run_sampling_gib(config, global_workers, micro_workers, logger, resume):
              "output_path": str(source["output_path"]),
              "files": [str(file) for file in source["files"]],
              "source_total": float(source["source_total"]),
-             "source_target_bytes": sum(requested[(index, b)] for b in BUCKETS),
-             "source_shortfall_bytes": max(0, sum(requested[(index, b)] for b in BUCKETS) -
+             "source_target_bytes": source_totals[index],
+             "source_shortfall_bytes": max(0, source_totals[index] -
                                            sum(written_bytes[(index, b)] for b in BUCKETS)),
              "source_excess_bytes": max(0, sum(written_bytes[(index, b)] for b in BUCKETS) -
-                                        sum(requested[(index, b)] for b in BUCKETS)),
-             "think_percentage": float(source["quotas"]["think"]),
-             "no_think_percentage": float(source["quotas"]["no_think"]),
+                                        source_totals[index]),
+             "distribution": source["distribution"],
+             "think_percentage": quota_percentage(source, "think"),
+             "no_think_percentage": quota_percentage(source, "no_think"),
              "requested_sample_bytes": {b: requested[(index, b)] for b in BUCKETS},
              "effective_sample_bytes": {b: targets[(index, b)] for b in BUCKETS},
              "status": "resumed" if index in resumed else "sampled",
@@ -910,8 +948,8 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
     logger.info("Run started: total_samples=%d, sources=%d, global_workers=%d, "
                 "micro_workers=%d, mode=%s, resume=%s", config["total_samples"],
                 len(config["sources"]), global_workers, micro_workers, config["mode"], resume)
-    requested_targets = sample_targets(config["sources"], config["mode"],
-                                       config["total_samples"])
+    source_totals, requested_targets = sample_targets(config["sources"], config["mode"],
+                                                      config["total_samples"])
     for source in config["sources"]:
         output_path = source["output_path"]
         if output_path.exists() and not output_path.is_file():
@@ -930,6 +968,7 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
     line_counts = [0] * len(config["sources"])
     with ThreadPoolExecutor(max_workers=active_sources) as executor:
         resumed = set()
+        natural_outputs = {}
         if resume:
             logger.info("Checking existing outputs for resumable sources")
             with tqdm(desc="Checking existing outputs", unit="line") as bar, ProgressReporter(
@@ -946,6 +985,11 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                     except (OSError, UnicodeError, ValueError) as exc:
                         logger.warning("Source %d existing output is invalid; resampling: %s",
                                        index + 1, exc)
+                        continue
+                    if source["distribution"] == "natural":
+                        natural_outputs[index] = (output_counts, existing_bytes)
+                        logger.info("Source %d resume requires an eligibility scan to check "
+                                    "its natural distribution", index + 1)
                         continue
                     expected = {bucket: requested_targets[(index, bucket)] for bucket in BUCKETS}
                     if output_counts == expected:
@@ -981,11 +1025,30 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                 template_errors[index] = template_skipped
                 invalid_errors[index] = invalid_skipped
 
+        for index, source in pending:
+            if source["distribution"] != "natural":
+                continue
+            requested_targets.update(natural_targets(index, source_totals[index], counts))
+            logger.info("Source %d using natural row distribution: %d think/%d no_think "
+                        "eligible rows", index + 1, counts[(index, "think")],
+                        counts[(index, "no_think")])
+            if index not in natural_outputs:
+                continue
+            output_counts, existing_bytes = natural_outputs[index]
+            expected = {bucket: requested_targets[(index, bucket)] for bucket in BUCKETS}
+            if output_counts == expected and sum(output_counts.values()) == source_totals[index]:
+                resumed.add(index)
+                for bucket in BUCKETS:
+                    counts[(index, bucket)] = output_counts[bucket]
+                    output_bytes[(index, bucket)] = existing_bytes[bucket]
+                logger.info("Source %d resumed: existing output matches the natural split; "
+                            "skipped sampling", index + 1)
+        pending = [(index, source) for index, source in pending if index not in resumed]
         targets = requested_targets.copy()
         ratio_fallback_used = [False] * len(config["sources"])
         skipped_sources = set()
         for index, source in pending:
-            source_target = sum(targets[(index, bucket)] for bucket in BUCKETS)
+            source_target = source_totals[index]
             available_total = sum(counts[(index, bucket)] for bucket in BUCKETS)
             if available_total < source_target:
                 skipped_sources.add(index)
@@ -1016,8 +1079,7 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
                             if index not in skipped_sources]
         sampling_line_count = sum(line_counts[index] for index, _ in sampling_sources)
         expected_output_total = (config["total_samples"] -
-                                 sum(sum(requested_targets[(index, bucket)] for bucket in BUCKETS)
-                                     for index in skipped_sources))
+                                 sum(source_totals[index] for index in skipped_sources))
         rngs = [random.Random(f"{config['seed']}:{index}")
                 for index in range(len(config["sources"]))]
         selected = {}
@@ -1106,13 +1168,12 @@ def _run_sampling(config, global_workers, micro_workers, logger, resume=None):
              "files": [str(file) for file in source["files"]],
              "source_total": (float(source["source_total"]) if config["mode"] == "percentage"
                               else source["source_total"]),
-             "source_target": (requested_targets[(index, "think")] +
-                               requested_targets[(index, "no_think")]),
-             "source_shortfall": (requested_targets[(index, "think")] +
-                                  requested_targets[(index, "no_think")] -
+             "source_target": source_totals[index],
+             "source_shortfall": (source_totals[index] -
                                   written[(index, "think")] - written[(index, "no_think")]),
-             "think_percentage": float(source["quotas"]["think"]),
-             "no_think_percentage": float(source["quotas"]["no_think"]),
+             "distribution": source["distribution"],
+             "think_percentage": quota_percentage(source, "think"),
+             "no_think_percentage": quota_percentage(source, "no_think"),
              "requested_sample_counts": {bucket: requested_targets[(index, bucket)]
                                          for bucket in BUCKETS},
              "status": ("resumed" if index in resumed else

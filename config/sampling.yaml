@@ -13,6 +13,7 @@ resume: true               # reuse completed outputs that match their quotas
 
 sources:
   # If a requested think/no_think split is unavailable, use the eligible source's natural ratio.
+  # To always use its natural ratio, set distribution: natural and omit think and no_think.
   - input_path: data/source_a/**/*.jsonl
     output_path: sampled_data/source_a.jsonl
     source_total: 50           # 50% of total_samples in percentage mode

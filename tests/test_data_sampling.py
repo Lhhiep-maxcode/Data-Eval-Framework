@@ -716,3 +716,118 @@ def test_resume_resamples_old_output_with_string_tool_arguments(tmp_path):
     assert read_jsonl(output)[0]["messages"][-1]["tool_calls"][0]["function"]["arguments"] == {
         "query": "ok"
     }
+
+
+@pytest.mark.parametrize("mode,source_total", [("absolute", 5), ("percentage", 50)])
+def test_explicit_natural_distribution_can_mix_with_fixed_and_resume(tmp_path, mode, source_total):
+    write_jsonl(tmp_path / "data" / "natural.jsonl",
+                [sample(f"plain {index}") for index in range(8)] +
+                [sample(f"reason {index} </think>") for index in range(2)])
+    write_jsonl(tmp_path / "data" / "fixed.jsonl",
+                [sample(f"plain {index}") for index in range(5)] +
+                [sample(f"reason {index} </think>") for index in range(5)])
+    config = write_config(tmp_path / "sampling.yaml", mode=mode, total_samples=10,
+                          resume=True, global_workers=2, sources=[
+                              {"input_path": "data/natural.jsonl", "output_path": "out/natural.jsonl",
+                               "source_total": source_total, "distribution": "natural"},
+                              {"input_path": "data/fixed.jsonl", "output_path": "out/fixed.jsonl",
+                               "source_total": source_total, "think": 50, "no_think": 50},
+                          ])
+    summary = data_sampling.run(config)
+    natural, fixed = summary["sources"]
+    assert summary["sampled_total"] == 10
+    assert natural["distribution"] == "natural"
+    assert natural["sampled"] == {"no_think": 4, "think": 1}
+    assert natural["requested_sample_counts"] == natural["sampled"]
+    assert natural["ratio_fallback_used"] is False
+    assert fixed["sampled"] == {"no_think": 3, "think": 2}
+    output = tmp_path / "out" / "natural.jsonl"
+    timestamp = output.stat().st_mtime_ns
+    resumed = data_sampling.run(config)
+    assert resumed["resumed_sources"] == 2
+    assert output.stat().st_mtime_ns == timestamp
+    assert resumed["sources"][0]["sampled"] == natural["sampled"]
+
+
+def test_explicit_natural_distribution_is_measured_after_filtering(tmp_path, monkeypatch):
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return list(range(len(messages[-1]["content"].split())))
+
+    monkeypatch.setattr(data_sampling.AutoTokenizer, "from_pretrained",
+                        lambda name: FakeTokenizer())
+    rows = [sample("this row is too long") for _ in range(6)] + [
+        sample("plain one"), sample("plain two"), sample("reason one </think>"),
+        sample("reason two </think>"), sample("invalid tools", tools="invalid")]
+    write_jsonl(tmp_path / "data" / "one.jsonl", rows)
+    config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=2,
+                          tokenizer="fake-tokenizer", sources=[
+                              {"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
+                               "source_total": 2, "distribution": "natural", "max_context_length": 3}
+                          ])
+    summary = data_sampling.run(config)
+    assert summary["sources"][0]["eligible"] == {"no_think": 2, "think": 2}
+    assert summary["sources"][0]["sampled"] == {"no_think": 1, "think": 1}
+    assert summary["sources"][0]["invalid_sample_errors"] == 1
+
+
+def test_explicit_natural_gib_distribution_uses_bytes_and_checkpoint_resume(tmp_path, monkeypatch):
+    rows = [sample(f"plain {index}") for index in range(20)] + [
+        sample("reason " + "x" * 1000 + " </think>") for _ in range(5)]
+    write_jsonl(tmp_path / "data" / "one.jsonl", rows)
+    config = write_config(tmp_path / "sampling.yaml", mode="absolute", sampling_unit="gib",
+                          total_gib=2000 / data_sampling.GIB, resume=True, sources=[
+                              {"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
+                               "source_total": 2000 / data_sampling.GIB, "distribution": "natural"}
+                          ])
+    summary = data_sampling.run(config)
+    source = summary["sources"][0]
+    natural_think_share = (source["eligible_bytes"]["think"] /
+                          sum(source["eligible_bytes"].values()))
+    assert source["requested_sample_bytes"]["think"] / 2000 == pytest.approx(
+        natural_think_share, abs=1 / 2000
+    )
+    assert natural_think_share > 0.6  # Thinking is only 20% of the rows.
+    assert source["ratio_fallback_used"] is False
+    assert summary["sampled_bytes"] == (tmp_path / "out" / "one.jsonl").stat().st_size
+    monkeypatch.setattr(data_sampling, "count_source",
+                        lambda *args: pytest.fail("resume should reuse the checkpoint"))
+    resumed = data_sampling.run(config)
+    assert resumed["resumed_sources"] == 1
+    assert resumed["sources"][0]["requested_sample_bytes"] == source["requested_sample_bytes"]
+
+
+@pytest.mark.parametrize("unit", ["samples", "gib"])
+def test_explicit_natural_distribution_with_no_eligible_rows_reports_shortfall(tmp_path, unit):
+    source = tmp_path / "data" / "empty.jsonl"
+    source.parent.mkdir(parents=True)
+    source.write_text("{invalid JSON}\n", encoding="utf-8")
+    quota = {"total_samples": 5} if unit == "samples" else {"total_gib": 500 / data_sampling.GIB}
+    config = write_config(tmp_path / "sampling.yaml", mode="percentage", sampling_unit=unit,
+                          **quota, sources=[
+                              {"input_path": "data/empty.jsonl", "output_path": "out/empty.jsonl",
+                               "source_total": 100, "distribution": "natural"}
+                          ])
+    summary = data_sampling.run(config)
+    assert summary["sampled_total"] == 0
+    assert summary["sources"][0]["invalid_sample_errors"] == 1
+    assert summary["shortfall" if unit == "samples" else "shortfall_bytes"] == (
+        5 if unit == "samples" else 500
+    )
+
+
+@pytest.mark.parametrize("distribution,extra,expected", [
+    ("natural", {"think": 50, "no_think": 50}, "omit think and no_think"),
+    ("unknown", {}, "distribution must be 'fixed' or 'natural'"),
+    ("fixed", {}, "no_think is required"),
+])
+def test_invalid_distribution_configuration_fails_before_writing(
+    tmp_path, distribution, extra, expected
+):
+    write_jsonl(tmp_path / "data" / "one.jsonl", [sample("plain")])
+    config = write_config(tmp_path / "sampling.yaml", mode="absolute", total_samples=1,
+                          sources=[{"input_path": "data/one.jsonl", "output_path": "out/one.jsonl",
+                                    "source_total": 1, "distribution": distribution, **extra}])
+    with pytest.raises(ValueError, match=expected):
+        data_sampling.run(config)
+    assert not (tmp_path / "out").exists()
